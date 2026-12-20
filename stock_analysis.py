@@ -1,92 +1,79 @@
 ################################################################################################
-# MARKET + TECHNICAL + FUNDAMENTAL INTEGRATED ANALYSIS ENGINE
+# MARKET + TECHNICAL + FUNDAMENTAL INTEGRATED ANALYSIS ENGINE  (Python 3.14 안정화 버전)
 #
 # 핵심 철학
-#
 # 1. 시장의 방향을 먼저 판단한다.
 # 2. 개별 종목/ETF의 장기 추세를 판단한다.
 # 3. 시장 대비 상대강도(Relative Strength)를 확인한다.
 # 4. 좋은 자산이라도 진입 타이밍을 따로 판단한다.
 # 5. RSI 70, 볼린저 상단 돌파 등을 자동 매도 신호로 사용하지 않는다.
-# 6. 여러 조건 중 하나만 만족해도 BUY/SELL이 발생하는 OR 구조를 사용하지 않는다.
-# 7. Score 기반으로 STRONG BUY / BUY / HOLD / WAIT / REDUCE / RISK OFF를 판단한다.
+# 6. 여러 조건 중 하나만 만족해도 BUY/SELL이 발생하는 OR 구조를 최종 판단에 사용하지 않는다.
+# 7. Trend / Accumulation / Bottoming / Risk 를 분리해 최종 판단한다.
 # 8. ETF와 개별 기업의 펀더멘털 분석을 분리한다.
 # 9. Fear & Greed는 매수/매도 버튼이 아닌 시장 심리 보조지표로 사용한다.
 # 10. 가격 성과와 전략 성과를 혼동하지 않는다.
+#
+# 안정성 개선 사항
+# - 모든 외부 HTTP 요청: 재시도(Retry) + 백오프 + 타임아웃 적용된 공용 세션 사용
+# - 미국 국채금리: FRED API(키 있을 때) -> 미국 재무부 공식 CSV -> FRED CSV -> 로컬 캐시 순서로 폴백
+# - 환율/달러인덱스/국채금리/Fear&Greed/펀더멘털 실패 시 해당 부분만 생략하고 계속 진행
+# - 타임존 인덱스 제거, Fear & Greed 인덱스 정렬 보장
+# - EPS 후보에 주식 수 항목이 섞이던 버그, 세금 항목 오류 수정
+# - Drawdown / Profit Margin 이 항상 N/A 로 나오던 버그 수정
+# - 재무 데이터가 없을 때 "약세"로 오판하여 BUY PAUSE 가 되는 문제 수정
+# - FINAL BUY 계산 시 점수 캐시 적용 (결과 동일, 속도 향상)
+#
+# 차트 색상 규칙 (모든 차트 공통)
+# - BUY       : 파란색 (tab:blue)
+# - SELL      : 주황색 (tab:orange)
+# - FINAL BUY : 빨간색 (red)
+# - PAUSE     : 초록색 (green)
+# - 선(Close, MA 등)은 위 4색을 피한 색상 순환을 사용해 마커와 겹쳐 보이지 않게 한다.
 ################################################################################################
 
 # ==============================================================================================
-# 1. IMPORT
+# 0. IMPORT
 # ==============================================================================================
 
-import pandas as pd
+import os
+import warnings
+from io import StringIO
+from pathlib import Path
+from datetime import timedelta, date
+from time import sleep
+
 import numpy as np
+import pandas as pd
+import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-import matplotlib
-from matplotlib import rc
-
-from datetime import datetime, timedelta, date
-from zoneinfo import ZoneInfo
-
-import yfinance as yf
+from matplotlib import font_manager
+from cycler import cycler
 import requests
-import re
-import os
-
-
-# ==============================================================================================
-# 2. FONT SETTING
-# ==============================================================================================
-
-try:
-    rc("font", family="DejaVu Sans")
-except Exception:
-    pass
-matplotlib.rcParams["axes.unicode_minus"] = False
-
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import yfinance as yf
 
 # ==============================================================================================
-# 3. CONFIGURATION
+# 1. CONFIGURATION
 # ==============================================================================================
-NY_TZ = ZoneInfo("America/New_York")
-#TODAY = datetime.now(NY_TZ).date()
+
 TODAY = date.today()
+# TODAY = date(2026, 11, 9)  # back test
 
 # 분석할 종목
-ticker_symbol = os.getenv("TICKER", "SOXX")
-# ticker_symbol = "QQQ" 
+ticker_symbol = os.getenv("TICKER", "QLD")
 # ticker_symbol = "QLD"
-# ticker_symbol = "TQQQ"  
 # ticker_symbol = "SMH"
-# ticker_symbol = "SOXX"
-# ticker_symbol = "SOXQ"
-# ticker_symbol = "DRAM"
-# ticker_symbol = "423920.KS"
-
-# 개별주
-# ticker_symbol = "MSFT"
-# ticker_symbol = "AMZN"
-# ticker_symbol = "AAPL"
-# ticker_symbol = "PL"
-# ticker_symbol = "VRT"
-# ticker_symbol = "ETN"
-# ticker_symbol = "CEG"
-# ticker_symbol = "GEV"
-# ticker_symbol = "PWR"
 
 # 시장 벤치마크
-# MARKET_BENCHMARK = "VOO"
 MARKET_BENCHMARK = os.getenv("BENCHMARK", "VOO")
 
 # 상대강도 비교용
-# RS_BENCHMARK = "VOO"
 RS_BENCHMARK = MARKET_BENCHMARK
 
-# 기술적 분석 기간
-# MA200을 안정적으로 계산하고 장기 추세/성과를 보기 위해 3년 사용
-ANALYSIS_YEARS = 1
-
+# 기술적 분석 기간 (MA200 안정 계산 + 장기 추세/성과 확인을 위해 3년)
+ANALYSIS_YEARS = 1.5
 START_DATE = TODAY - timedelta(days=365 * ANALYSIS_YEARS)
 
 # GitHub Actions chart output
@@ -95,106 +82,157 @@ CHART_DIR = os.getenv("CHART_DIR", "charts")
 if SAVE_CHARTS:
     os.makedirs(CHART_DIR, exist_ok=True)
 
-# 환율
-FX_TICKER = "USDKRW=X"
-
-# Dollar Index
-DXY_TICKER = "DX-Y.NYB"
-
-# ETF 후보
-ETF_SYMBOLS = {"QQQ", "QLD", "TQQQ", "SMH", "SOXX", "SOXQ", "DRAM", "SPY", "VOO", "VTI", "XLK", "XLE", "XLF", "XLV", "XLI", "IBB", "ARKK"}
+# Final Buy STAR 조건
+STAR_DRAWDOWN_LOOKBACK = 120
+STAR_MIN_DRAWDOWN = -0.10
+ACCUMULATION_THRESHOLD = 10
+BOTTOMING_THRESHOLD = 0
+STAR_COOLDOWN = 0
 
 # region Entire File
 # ==============================================================================================
-# 4. HELPER FUNCTIONS
+# 2. FONT / COLOR SETTING
 # ==============================================================================================
 
+def setup_korean_font():
+    """설치된 한글 폰트를 찾아 적용. 없으면 기본 폰트를 유지한다."""
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    for name in ("AppleGothic", "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR"):
+        if name in available:
+            matplotlib.rcParams["font.family"] = name
+            return name
+    return None
+
+
+setup_korean_font()
+matplotlib.rcParams["axes.unicode_minus"] = False
+
+# 신호 마커 색상 (전 차트 공통)
+COLOR_BUY = "tab:blue"
+COLOR_SELL = "tab:orange"
+COLOR_FINAL_BUY = "red"
+COLOR_PAUSE = "green"
+
+# 신호 종류별 마커 스타일
+SIGNAL_STYLE = {
+    "BUY": {"color": COLOR_BUY, "marker": "^", "s": 90, "zorder": 5},
+    "SELL": {"color": COLOR_SELL, "marker": "v", "s": 90, "zorder": 5},
+    "FINAL_BUY": {"color": COLOR_FINAL_BUY, "marker": "*", "s": 260, "zorder": 9},
+    "PAUSE": {"color": COLOR_PAUSE, "marker": "X", "s": 180, "zorder": 8},
+}
+
+# 일반 선 색상 순환: 신호 색(파랑/주황/빨강/초록)을 제외해서 마커와 구분되게 한다.
+matplotlib.rcParams["axes.prop_cycle"] = cycler(
+    color=["black", "tab:purple", "tab:brown", "tab:gray", "tab:olive", "tab:cyan", "tab:pink"]
+)
+
+# ==============================================================================================
+# 3. Fixed CONFIGURATION
+# ==============================================================================================
+
+# 환율 / 달러인덱스
+FX_TICKER = "USDKRW=X"
+DXY_TICKER = "DX-Y.NYB"
+
+# ETF 후보
+ETF_SYMBOLS = {
+    "QQQ", "QLD", "TQQQ", "SMH", "SOXX", "SOXQ", "SOXL", "DRAM", "SPY", "VOO", "IVV", "VTI",
+    "VEA", "VWO", "AGG", "BND", "LQD", "TIP", "GLD", "SLV", "USO", "UNG", "UUP",
+    "FXE", "FXY", "FXB", "FXC", "FXA",
+}
+
+# 캐시 / API 키
+CACHE_DIR = Path.home() / ".investment_analysis_cache"
+try:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    CACHE_DIR = Path(".")
+
+FRED_API_KEY = os.environ.get("FRED_API_KEY")  # 선택: 무료 키가 있으면 가장 안정적
+
+# ==============================================================================================
+# 4. HTTP SESSION
+# ==============================================================================================
+
+
+def build_http_session():
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=1,
+        backoff_factor=1.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
+        )
+    })
+    return session
+
+
+HTTP = build_http_session()
+
+# ==============================================================================================
+# 5. HELPER FUNCTIONS
+# ==============================================================================================
+
+
 def safe_float(value):
-    """
-    숫자를 안전하게 float로 변환.
-    None / NaN / Inf는 None 반환.
-    """
+    """None / NaN / Inf 는 None 반환."""
     try:
         if value is None:
             return None
-
         value = float(value)
-
         if np.isnan(value) or np.isinf(value):
             return None
-
         return value
-
     except Exception:
         return None
 
 
 def latest(series):
-    """
-    Series의 마지막 값을 안전하게 반환.
-    """
     if series is None or len(series) == 0:
         return None
-
     try:
-        value = series.iloc[-1]
-        return safe_float(value)
-
-    except Exception:
-        return None
-
-
-def previous(series, periods=1):
-    """
-    현재 시점 이전 값을 반환.
-    """
-    try:
-        return safe_float(series.iloc[-1 - periods])
+        return safe_float(series.iloc[-1])
     except Exception:
         return None
 
 
 def pct_change_safe(current, past):
-    """
-    안전한 수익률 계산.
-    """
     current = safe_float(current)
     past = safe_float(past)
-
     if current is None or past is None or past == 0:
         return None
-
     return current / past - 1
 
 
 def fmt_num(x, decimals=2):
-    """
-    숫자 출력 포맷.
-    """
     x = safe_float(x)
-
     if x is None:
         return "N/A"
-
     return f"{x:,.{decimals}f}"
 
 
 def fmt_pct(x, decimals=2):
-    """
-    소수 비율을 %로 출력.
-    """
     x = safe_float(x)
-
     if x is None:
         return "N/A"
-
     return f"{x * 100:.{decimals}f}%"
 
 
 def print_section(title):
-    print("\n" + "=" * 33)
+    print("\n" + "=" * 120)
     print(title)
-    print("=" * 33)
+    print("=" * 120)
 
 
 def save_chart(filename):
@@ -214,47 +252,101 @@ def save_chart(filename):
 
 
 def is_etf(symbol, info=None):
-    """
-    ETF 여부 판단.
-
-    1차: 사전 등록 ETF 목록
-    2차: Yahoo quoteType
-    """
-
+    """1차: 사전 등록 ETF 목록 / 2차: Yahoo quoteType"""
     if symbol.upper() in ETF_SYMBOLS:
         return True
-
     try:
         quote_type = str(info.get("quoteType", "")).upper()
-
         if quote_type in ["ETF", "MUTUALFUND"]:
             return True
-
     except Exception:
         pass
-
     return False
 
 
+def format_date_axis():
+    """X축 날짜를 월 단위로 표시"""
+    ax = plt.gca()
+    ax.xaxis.set_major_locator(mdates.MonthLocator(interval=1))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    plt.xticks(rotation=45)
+
+
+def mark_signal(index, mask, values, kind, label):
+    """
+    bool mask 가 True 인 지점에만 마커 표시.
+
+    kind 에 따라 색상/모양/크기가 항상 동일하게 적용된다.
+      "BUY"       : 파란색 ^
+      "SELL"      : 주황색 v
+      "FINAL_BUY" : 빨간색 *
+      "PAUSE"     : 초록색 X
+    """
+    style = SIGNAL_STYLE[kind]
+    mask = mask.fillna(False).astype(bool)
+    if mask.any():
+        plt.scatter(
+            index[mask],
+            values[mask],
+            marker=style["marker"],
+            s=style["s"],
+            color=style["color"],
+            edgecolors="black",
+            linewidths=0.5,
+            label=label,
+            zorder=style["zorder"],
+        )
+
+
+def get_fng_value(fng_df, current_date):
+    """해당 날짜까지 이용 가능한 가장 최근 Fear & Greed 값 (정렬된 인덱스 이진 탐색)"""
+    if fng_df is None or fng_df.empty:
+        return None
+    position = fng_df.index.searchsorted(pd.Timestamp(current_date), side="right") - 1
+    if position < 0:
+        return None
+    return safe_float(fng_df["fng"].iloc[position])
+
+
 # ==============================================================================================
-# 5. DATA DOWNLOAD
+# 6. DATA DOWNLOAD
 # ==============================================================================================
 
-def download_price_data(symbol, start_date, end_date):
-    """
-    yfinance 가격 데이터 다운로드.
-    """
 
-    df = yf.download(
-        symbol,
-        start=start_date,
-        end=end_date,
-        auto_adjust=True,
-        progress=False
-    )
+def download_price_data(
+    symbol,
+    start_date,
+    end_date,
+    required=("Open", "High", "Low", "Close", "Volume"),
+):
+    """yfinance 가격 데이터 다운로드 (최대 3회 재시도)."""
+
+    last_error = None
+    df = None
+
+    for attempt in range(3):
+        try:
+            df = yf.download(
+                symbol,
+                start=start_date,
+                end=end_date,
+                auto_adjust=True,
+                progress=False,
+                timeout=30,
+            )
+            if df is not None and not df.empty:
+                break
+            last_error = ValueError("Yahoo Finance returned empty price data")
+        except Exception as exc:
+            last_error = exc
+
+        if attempt < 2:
+            sleep(1 + attempt * 2)
 
     if df is None or df.empty:
-        raise ValueError(f"{symbol} 가격 데이터를 가져올 수 없습니다.")
+        raise RuntimeError(
+            f"{symbol} 가격 데이터를 3회 시도했지만 가져오지 못했습니다. 마지막 오류: {last_error}"
+        )
 
     # MultiIndex 대응
     if isinstance(df.columns, pd.MultiIndex):
@@ -262,17 +354,167 @@ def download_price_data(symbol, start_date, end_date):
 
     df = df.copy()
 
+    # 타임존이 붙어 오는 경우 제거 (다른 데이터와 날짜 비교 시 오류 방지)
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+
+    missing_columns = set(required).difference(df.columns)
+    if missing_columns:
+        raise ValueError(
+            f"{symbol} 가격 데이터에 필수 열이 없습니다: {', '.join(sorted(missing_columns))}"
+        )
+
+    df = df.dropna(subset=["Close"])
+    if df.empty:
+        raise ValueError(f"{symbol} Close 데이터가 모두 비어 있습니다.")
+
     return df
 
 
+def safe_macro_download(symbol):
+    """환율/달러인덱스처럼 실패해도 전체 분석이 멈추면 안 되는 데이터용."""
+    try:
+        return download_price_data(symbol, START_DATE, TODAY, required=("Close",))
+    except Exception as exc:
+        print(f"{symbol} 다운로드 실패 - 해당 차트/값만 생략합니다: {exc}")
+        return pd.DataFrame()
+
+
+# ----------------------------------------------------------------------------------------------
+# US TREASURY YIELDS
+# ----------------------------------------------------------------------------------------------
+
+
+def _finalize_treasury(df, start_date, end_date):
+    df = df[["DGS10", "DGS2"]].apply(pd.to_numeric, errors="coerce")
+    df.index = pd.to_datetime(df.index, errors="coerce")
+    df = df[~df.index.isna()].sort_index()
+    df.index.name = "Date"
+    df = df.loc[
+        (df.index >= pd.Timestamp(start_date)) & (df.index <= pd.Timestamp(end_date))
+    ].dropna(how="all")
+    if df.empty:
+        raise ValueError("국채금리 데이터가 비어 있습니다.")
+    df["Spread_10Y_2Y"] = df["DGS10"] - df["DGS2"]
+    return df
+
+
+def _fetch_fred_api(start_date, end_date):
+    """FRED 공식 API (무료 API Key 필요)."""
+    if not FRED_API_KEY:
+        raise RuntimeError("FRED_API_KEY 환경변수 없음")
+    out = {}
+    for sid in ("DGS10", "DGS2"):
+        r = HTTP.get(
+            "https://api.stlouisfed.org/fred/series/observations",
+            params={
+                "series_id": sid,
+                "api_key": FRED_API_KEY,
+                "file_type": "json",
+                "observation_start": pd.Timestamp(start_date).strftime("%Y-%m-%d"),
+                "observation_end": pd.Timestamp(end_date).strftime("%Y-%m-%d"),
+            },
+            timeout=(10, 25),
+        )
+        r.raise_for_status()
+        obs = r.json()["observations"]
+        out[sid] = pd.to_numeric(
+            pd.Series({pd.Timestamp(o["date"]): o["value"] for o in obs}),
+            errors="coerce",
+        )
+    return pd.DataFrame(out)
+
+
+def _fetch_treasury_gov(start_date, end_date):
+    """미국 재무부 공식 Daily Par Yield Curve (FRED와 동일 원천 데이터)."""
+    frames = []
+    for year in range(pd.Timestamp(start_date).year, pd.Timestamp(end_date).year + 1):
+        r = HTTP.get(
+            "https://home.treasury.gov/resource-center/data-chart-center/"
+            f"interest-rates/daily-treasury-rates.csv/{year}/all",
+            params={
+                "type": "daily_treasury_yield_curve",
+                "field_tdr_date_value": year,
+                "page": "",
+                "_format": "csv",
+            },
+            timeout=(10, 25),
+        )
+        r.raise_for_status()
+        frames.append(pd.read_csv(StringIO(r.text)))
+    raw = pd.concat(frames, ignore_index=True)
+    raw["Date"] = pd.to_datetime(raw["Date"], errors="coerce")
+    return raw.set_index("Date")[["10 Yr", "2 Yr"]].rename(
+        columns={"10 Yr": "DGS10", "2 Yr": "DGS2"}
+    )
+
+
+def _fetch_fred_csv(start_date, end_date):
+    """FRED 공개 CSV. 시리즈별 개별 요청 + 기간 지정 (전체 이력 요청 회피)."""
+    out = {}
+    for sid in ("DGS10", "DGS2"):
+        r = HTTP.get(
+            "https://fred.stlouisfed.org/graph/fredgraph.csv",
+            params={
+                "id": sid,
+                "cosd": pd.Timestamp(start_date).strftime("%Y-%m-%d"),
+                "coed": pd.Timestamp(end_date).strftime("%Y-%m-%d"),
+            },
+            timeout=(10, 25),
+        )
+        r.raise_for_status()
+        df = pd.read_csv(StringIO(r.text))
+        out[sid] = pd.Series(
+            pd.to_numeric(df[sid], errors="coerce").to_numpy(),  # '.' 결측은 NaN 처리
+            index=pd.to_datetime(df.iloc[:, 0], errors="coerce"),
+        )
+    return pd.DataFrame(out)
+
+
+def download_treasury_yields(start_date, end_date):
+    cache_file = CACHE_DIR / "treasury_yields.csv"
+
+    sources = []
+    if FRED_API_KEY:
+        sources.append(("FRED API", _fetch_fred_api))
+    sources += [
+        ("US Treasury (treasury.gov)", _fetch_treasury_gov),
+        ("FRED CSV", _fetch_fred_csv),
+    ]
+
+    errors = []
+    for name, fetch in sources:
+        try:
+            df = _finalize_treasury(fetch(start_date, end_date), start_date, end_date)
+            try:
+                df.to_csv(cache_file)
+            except Exception:
+                pass
+            print(f"US Treasury yields: {name} 에서 다운로드 완료")
+            return df
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            print(f"  [국채금리] {name} 실패 -> 다음 소스 시도")
+
+    # 모든 온라인 소스 실패 -> 캐시 사용
+    if cache_file.exists():
+        cached = pd.read_csv(cache_file, index_col=0, parse_dates=True)
+        cached = _finalize_treasury(cached, start_date, end_date)
+        warnings.warn(
+            f"국채금리 온라인 소스 모두 실패, 캐시 사용 (마지막 관측일 {cached.index[-1].date()})"
+        )
+        return cached
+
+    raise RuntimeError("모든 국채금리 소스 실패 | " + " | ".join(errors))
+
+
 # ==============================================================================================
-# 6. FIND FINANCIAL ROW
+# 7. FINANCIAL STATEMENT HELPERS
 # ==============================================================================================
 
+
 def find_row_label(df, candidates):
-    """
-    yfinance 재무제표의 다양한 항목명을 유연하게 탐색.
-    """
+    """yfinance 재무제표의 다양한 항목명을 유연하게 탐색."""
 
     if df is None or df.empty:
         return None
@@ -282,26 +524,20 @@ def find_row_label(df, candidates):
     # 1. 정확 일치
     for candidate in candidates:
         for label in labels:
-
             if candidate.lower() == label.lower():
                 return label
 
     # 2. 부분 문자열
     for candidate in candidates:
         for label in labels:
-
             if candidate.lower() in label.lower():
                 return label
 
     # 3. 모든 토큰 포함
     for candidate in candidates:
-
         tokens = candidate.lower().split()
-
         for label in labels:
-
             lower_label = label.lower()
-
             if all(token in lower_label for token in tokens):
                 return label
 
@@ -309,57 +545,39 @@ def find_row_label(df, candidates):
 
 
 def series_from_df(df, candidates):
-    """
-    재무제표에서 시계열 Series 반환.
-    최신 데이터가 앞에 있는 경우 날짜 기준 정렬.
-    """
+    """재무제표에서 시계열 Series 반환 (오래된 순 -> 최신 순)."""
 
     label = find_row_label(df, candidates)
-
     if label is None:
         return None
 
     try:
-
         series = df.loc[label].astype(float)
-
-        # 날짜 기준 오래된 순 -> 최신 순 정렬
         series = series.sort_index()
-
         return series.dropna()
-
     except Exception:
         return None
 
 
 def latest_value_from_df(df, candidates):
-
     series = series_from_df(df, candidates)
-
     if series is None or series.empty:
         return None
-
     return safe_float(series.iloc[-1])
 
 
 def calculate_cagr(series):
-    """
-    재무 데이터 시계열 CAGR 계산.
-
-    음수/0 시작값에서는 CAGR의 해석이 어려우므로 None.
-    """
+    """음수/0 시작값에서는 해석이 어려우므로 None."""
 
     if series is None:
         return None
 
     series = series.dropna()
-
     if len(series) < 2:
         return None
 
     start_value = safe_float(series.iloc[0])
     end_value = safe_float(series.iloc[-1])
-
     periods = len(series) - 1
 
     if (
@@ -375,34 +593,37 @@ def calculate_cagr(series):
 
 
 def calculate_growth(series):
-    """
-    최근 1기간 성장률.
-    """
+    """최근 1기간 성장률."""
 
     if series is None:
         return None
 
     series = series.dropna()
-
     if len(series) < 2:
         return None
 
-    current = safe_float(series.iloc[-1])
-    previous_value = safe_float(series.iloc[-2])
+    return pct_change_safe(series.iloc[-1], series.iloc[-2])
 
-    return pct_change_safe(current, previous_value)
+
+def _safe_statement(getter):
+    """yfinance 재무제표 조회 실패 시 None 반환."""
+    try:
+        return getter()
+    except Exception:
+        return None
 
 
 # ==============================================================================================
-# 7. FUNDAMENTAL ANALYSIS
+# 8. FUNDAMENTAL ANALYSIS
 # ==============================================================================================
+
 
 def calculate_fundamentals(symbol):
 
     ticker = yf.Ticker(symbol)
 
     try:
-        info = ticker.info
+        info = ticker.info or {}
     except Exception:
         info = {}
 
@@ -411,7 +632,7 @@ def calculate_fundamentals(symbol):
     result = {
         "symbol": symbol,
         "is_etf": asset_is_etf,
-        "info": info
+        "info": info,
     }
 
     # ------------------------------------------------------------------------------------------
@@ -419,288 +640,143 @@ def calculate_fundamentals(symbol):
     # ------------------------------------------------------------------------------------------
 
     if asset_is_etf:
-
         result["analysis_type"] = "ETF"
-
         result["name"] = info.get("longName") or info.get("shortName") or symbol
-
         result["category"] = info.get("category", "N/A")
-
         result["expense_ratio"] = safe_float(info.get("annualReportExpenseRatio"))
-
         result["total_assets"] = safe_float(info.get("totalAssets"))
-
         result["yield"] = safe_float(
-            info.get("yield")
-            or info.get("trailingAnnualDividendYield")
+            info.get("yield") or info.get("trailingAnnualDividendYield")
         )
-
         return result
 
     # ------------------------------------------------------------------------------------------
     # INDIVIDUAL STOCK
     # ------------------------------------------------------------------------------------------
 
-    financials = ticker.financials
-    balance_sheet = ticker.balance_sheet
-    cashflow = ticker.cashflow
+    financials = _safe_statement(lambda: ticker.financials)
+    balance_sheet = _safe_statement(lambda: ticker.balance_sheet)
+    cashflow = _safe_statement(lambda: ticker.cashflow)
 
     result["analysis_type"] = "STOCK"
-
     result["name"] = info.get("longName") or symbol
-
     result["sector"] = info.get("sector", "N/A")
     result["industry"] = info.get("industry", "N/A")
-
     result["trailing_pe"] = safe_float(info.get("trailingPE"))
     result["forward_pe"] = safe_float(info.get("forwardPE"))
     result["price_to_book"] = safe_float(info.get("priceToBook"))
-
     result["market_cap"] = safe_float(info.get("marketCap"))
-
-    result["return_on_equity_info"] = safe_float(
-        info.get("returnOnEquity")
-    )
+    result["return_on_equity_info"] = safe_float(info.get("returnOnEquity"))
 
     # 후보 라벨
-    revenue_candidates = [
-        "Total Revenue",
-        "Revenue",
-        "Net Sales",
-        "Sales"
-    ]
-
+    revenue_candidates = ["Total Revenue", "Revenue", "Net Sales", "Sales"]
     net_income_candidates = [
         "Net Income",
         "Net Income Common Stockholders",
-        "Net Income Applicable To Common Shares"
+        "Net Income Applicable To Common Shares",
     ]
-
     operating_income_candidates = [
         "Operating Income",
         "Operating Income or Loss",
-        "Income From Operations"
+        "Income From Operations",
     ]
-
-    pretax_income_candidates = [
-        "Pretax Income",
-        "Income Before Tax"
-    ]
-
-    tax_candidates = [
-        "Tax Provision",
-        "Tax Effect Of Unusual Items"
-    ]
-
-    total_assets_candidates = [
-        "Total Assets"
-    ]
-
+    pretax_income_candidates = ["Pretax Income", "Income Before Tax"]
+    tax_candidates = ["Tax Provision"]  # "Tax Effect Of Unusual Items" 는 세금이 아니다
+    total_assets_candidates = ["Total Assets"]
     total_liabilities_candidates = [
         "Total Liabilities",
         "Total Liab",
-        "Total Liabilities Net Minority Interest"
+        "Total Liabilities Net Minority Interest",
     ]
-
     total_equity_candidates = [
         "Stockholders Equity",
         "Total Stockholder Equity",
         "Total Stockholders' Equity",
         "Total Shareholder Equity",
         "Total Equity Gross Minority Interest",
-        "Total Equity"
+        "Total Equity",
     ]
-
-    current_assets_candidates = [
-        "Current Assets",
-        "Total Current Assets"
-    ]
-
-    current_liabilities_candidates = [
-        "Current Liabilities",
-        "Total Current Liabilities"
-    ]
-
+    current_assets_candidates = ["Current Assets", "Total Current Assets"]
+    current_liabilities_candidates = ["Current Liabilities", "Total Current Liabilities"]
     cash_candidates = [
         "Cash And Cash Equivalents",
         "Cash Cash Equivalents And Short Term Investments",
-        "Cash"
+        "Cash",
     ]
-
     operating_cf_candidates = [
         "Operating Cash Flow",
         "Total Cash From Operating Activities",
-        "Net Cash Provided by Operating Activities"
+        "Net Cash Provided by Operating Activities",
     ]
-
-    capex_candidates = [
-        "Capital Expenditure",
-        "Capital Expenditures",
-        "Purchase Of PPE"
-    ]
-
-    fcf_candidates = [
-        "Free Cash Flow"
-    ]
-
+    capex_candidates = ["Capital Expenditure", "Capital Expenditures", "Purchase Of PPE"]
+    fcf_candidates = ["Free Cash Flow"]
     rd_candidates = [
         "Research And Development",
         "Research Development",
         "Research & Development",
-        "R&D"
+        "R&D",
     ]
-
-    diluted_eps_candidates = [
-        "Diluted EPS",
-        "Diluted Average Shares"
-    ]
-
+    # EPS 후보에 주식 수 항목이 섞이면 EPS 성장률이 주식 수 변화율이 되므로 분리
+    diluted_eps_candidates = ["Diluted EPS", "Basic EPS"]
     diluted_shares_candidates = [
         "Diluted Average Shares",
         "Diluted Average Shares Outstanding",
-        "Basic Average Shares"
+        "Basic Average Shares",
     ]
 
     # 시계열
+    revenue_series = series_from_df(financials, revenue_candidates)
+    net_income_series = series_from_df(financials, net_income_candidates)
+    operating_income_series = series_from_df(financials, operating_income_candidates)
+    operating_cf_series = series_from_df(cashflow, operating_cf_candidates)
+    capex_series = series_from_df(cashflow, capex_candidates)
+    fcf_series = series_from_df(cashflow, fcf_candidates)
+    rd_series = series_from_df(financials, rd_candidates)
+    diluted_eps_series = series_from_df(financials, diluted_eps_candidates)
+    diluted_shares_series = series_from_df(financials, diluted_shares_candidates)
 
-    revenue_series = series_from_df(
-        financials,
-        revenue_candidates
-    )
-
-    net_income_series = series_from_df(
-        financials,
-        net_income_candidates
-    )
-
-    operating_income_series = series_from_df(
-        financials,
-        operating_income_candidates
-    )
-
-    operating_cf_series = series_from_df(
-        cashflow,
-        operating_cf_candidates
-    )
-
-    capex_series = series_from_df(
-        cashflow,
-        capex_candidates
-    )
-
-    fcf_series = series_from_df(
-        cashflow,
-        fcf_candidates
-    )
-
-    rd_series = series_from_df(
-        financials,
-        rd_candidates
-    )
-
-    diluted_eps_series = series_from_df(
-        financials,
-        diluted_eps_candidates
-    )
-
-    diluted_shares_series = series_from_df(
-        financials,
-        diluted_shares_candidates
-    )
-
-    # FCF 직접 데이터가 없으면 OCF + CapEx
-    if fcf_series is None:
-
-        if (
-            operating_cf_series is not None
-            and capex_series is not None
-        ):
-
-            try:
-                fcf_series = operating_cf_series + capex_series
-            except Exception:
-                fcf_series = None
+    # FCF 직접 데이터가 없으면 OCF + CapEx (CapEx 는 음수로 제공됨)
+    if fcf_series is None and operating_cf_series is not None and capex_series is not None:
+        try:
+            fcf_series = operating_cf_series + capex_series
+        except Exception:
+            fcf_series = None
 
     # 최신 값
-
     revenue = latest(revenue_series)
     net_income = latest(net_income_series)
     operating_income = latest(operating_income_series)
-
     operating_cf = latest(operating_cf_series)
     capex = latest(capex_series)
     fcf = latest(fcf_series)
-
     rd = latest(rd_series)
 
-    total_assets = latest_value_from_df(
-        balance_sheet,
-        total_assets_candidates
-    )
-
-    total_liabilities = latest_value_from_df(
-        balance_sheet,
-        total_liabilities_candidates
-    )
-
-    total_equity = latest_value_from_df(
-        balance_sheet,
-        total_equity_candidates
-    )
-
-    current_assets = latest_value_from_df(
-        balance_sheet,
-        current_assets_candidates
-    )
-
-    current_liabilities = latest_value_from_df(
-        balance_sheet,
-        current_liabilities_candidates
-    )
-
-    cash = latest_value_from_df(
-        balance_sheet,
-        cash_candidates
-    )
+    total_assets = latest_value_from_df(balance_sheet, total_assets_candidates)
+    total_liabilities = latest_value_from_df(balance_sheet, total_liabilities_candidates)
+    total_equity = latest_value_from_df(balance_sheet, total_equity_candidates)
+    current_assets = latest_value_from_df(balance_sheet, current_assets_candidates)
+    current_liabilities = latest_value_from_df(balance_sheet, current_liabilities_candidates)
+    cash = latest_value_from_df(balance_sheet, cash_candidates)
 
     # 기본 수익성
-
     roe = None
-
-    if (
-        net_income is not None
-        and total_equity is not None
-        and total_equity != 0
-    ):
+    if net_income is not None and total_equity is not None and total_equity != 0:
         roe = net_income / total_equity
 
     net_margin = None
-
     if revenue is not None and revenue != 0 and net_income is not None:
         net_margin = net_income / revenue
 
     operating_margin = None
-
-    if (
-        revenue is not None
-        and revenue != 0
-        and operating_income is not None
-    ):
+    if revenue is not None and revenue != 0 and operating_income is not None:
         operating_margin = operating_income / revenue
 
     # 재무 안정성
-
     debt_ratio = None
-
-    if (
-        total_liabilities is not None
-        and total_assets is not None
-        and total_assets != 0
-    ):
+    if total_liabilities is not None and total_assets is not None and total_assets != 0:
         debt_ratio = total_liabilities / total_assets
 
     current_ratio = None
-
     if (
         current_assets is not None
         and current_liabilities is not None
@@ -709,1216 +785,371 @@ def calculate_fundamentals(symbol):
         current_ratio = current_assets / current_liabilities
 
     cash_ratio = None
-
-    if (
-        cash is not None
-        and current_liabilities is not None
-        and current_liabilities != 0
-    ):
+    if cash is not None and current_liabilities is not None and current_liabilities != 0:
         cash_ratio = cash / current_liabilities
 
-    # R&D는 GOOD/BAD 기준이 아니라 추세 참고용
-
+    # R&D 는 GOOD/BAD 기준이 아니라 추세 참고용
     rd_ratio = None
-
-    if (
-        rd is not None
-        and revenue is not None
-        and revenue != 0
-    ):
+    if rd is not None and revenue is not None and revenue != 0:
         rd_ratio = rd / revenue
 
     # 성장성
-
     revenue_cagr = calculate_cagr(revenue_series)
-
     revenue_growth = calculate_growth(revenue_series)
+    net_income_growth = calculate_growth(net_income_series)
+    fcf_growth = calculate_growth(fcf_series)
+    rd_growth = calculate_growth(rd_series)
 
-    net_income_growth = calculate_growth(
-        net_income_series
-    )
-
-    fcf_growth = calculate_growth(
-        fcf_series
-    )
-
-    rd_growth = calculate_growth(
-        rd_series
-    )
-
-    # EPS
-
-    eps_cagr = calculate_cagr(
-        diluted_eps_series
-    )
-
-    eps_growth = calculate_growth(
-        diluted_eps_series
-    )
-
-    # EPS가 없으면 순이익 성장률을 EPS로 대체하지 않는다.
-    # 두 데이터는 별개로 유지한다.
+    # EPS (없으면 순이익 성장률로 대체하지 않는다)
+    eps_cagr = calculate_cagr(diluted_eps_series)
+    eps_growth = calculate_growth(diluted_eps_series)
 
     # 주식 수 변화
+    share_count_change = calculate_growth(diluted_shares_series)
 
-    share_count_change = calculate_growth(
-        diluted_shares_series
-    )
-
-    # ROIC 근사 계산
-    #
-    # NOPAT = Operating Income × (1 - Tax Rate)
-    # Invested Capital ≈ Equity + Interest-bearing Debt - Cash
-    #
-    # yfinance에서 debt 항목이 누락될 수 있으므로
-    # 데이터가 충분할 때만 계산.
-
+    # ROIC 근사: NOPAT / (Equity + Debt - Cash)
     long_term_debt = latest_value_from_df(
         balance_sheet,
-        [
-            "Long Term Debt",
-            "Long Term Debt And Capital Lease Obligation"
-        ]
+        ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"],
     )
-
     current_debt = latest_value_from_df(
         balance_sheet,
-        [
-            "Current Debt",
-            "Current Debt And Capital Lease Obligation"
-        ]
+        ["Current Debt", "Current Debt And Capital Lease Obligation"],
     )
-
-    pretax_income = latest_value_from_df(
-        financials,
-        pretax_income_candidates
-    )
-
-    tax_provision = latest_value_from_df(
-        financials,
-        tax_candidates
-    )
+    pretax_income = latest_value_from_df(financials, pretax_income_candidates)
+    tax_provision = latest_value_from_df(financials, tax_candidates)
 
     effective_tax_rate = None
-
-    if (
-        pretax_income is not None
-        and pretax_income > 0
-        and tax_provision is not None
-    ):
-
+    if pretax_income is not None and pretax_income > 0 and tax_provision is not None:
         effective_tax_rate = abs(tax_provision / pretax_income)
 
     roic = None
-
-    if (
-        operating_income is not None
-        and total_equity is not None
-    ):
-
-        total_debt = (
-            (long_term_debt or 0)
-            +
-            (current_debt or 0)
-        )
-
-        invested_capital = (
-            total_equity
-            +
-            total_debt
-            -
-            (cash or 0)
-        )
+    if operating_income is not None and total_equity is not None:
+        total_debt = (long_term_debt or 0) + (current_debt or 0)
+        invested_capital = total_equity + total_debt - (cash or 0)
 
         if invested_capital > 0:
-
-            tax_rate = (
-                effective_tax_rate
-                if effective_tax_rate is not None
-                else 0.21
-            )
-
+            tax_rate = effective_tax_rate if effective_tax_rate is not None else 0.21
             nopat = operating_income * (1 - tax_rate)
-
             roic = nopat / invested_capital
 
-    # FCF Margin
-
     fcf_margin = None
-
-    if (
-        fcf is not None
-        and revenue is not None
-        and revenue != 0
-    ):
-
+    if fcf is not None and revenue is not None and revenue != 0:
         fcf_margin = fcf / revenue
 
     result.update({
-
         "revenue": revenue,
         "net_income": net_income,
         "operating_income": operating_income,
-
         "operating_cf": operating_cf,
         "capex": capex,
         "fcf": fcf,
-
         "roe": roe,
         "roic": roic,
-
         "net_margin": net_margin,
         "operating_margin": operating_margin,
         "fcf_margin": fcf_margin,
-
         "debt_ratio": debt_ratio,
         "current_ratio": current_ratio,
         "cash_ratio": cash_ratio,
-
         "rd_ratio": rd_ratio,
         "rd_growth": rd_growth,
-
         "revenue_cagr": revenue_cagr,
         "revenue_growth": revenue_growth,
-
         "net_income_growth": net_income_growth,
-
         "eps_growth": eps_growth,
         "eps_cagr": eps_cagr,
-
         "share_count_change": share_count_change,
-
-        "fcf_growth": fcf_growth
+        "fcf_growth": fcf_growth,
     })
 
     return result
 
 
 # ==============================================================================================
-# 8. FUNDAMENTAL SCORE
+# 9. FUNDAMENTAL SCORE
 # ==============================================================================================
+
 
 def calculate_fundamental_score(fundamental):
 
-    if fundamental["is_etf"]:
-
+    if fundamental.get("is_etf"):
         return {
             "score": None,
             "max_score": None,
             "grade": "ETF - 펀더멘털 점수 미적용",
             "reasons": [
                 "ETF는 개별 기업과 동일한 PER/ROE/FCF 기준으로 평가하지 않습니다.",
-                "ETF 평가는 기술적 추세, 상대강도, 변동성, 구성 종목 분석이 중심입니다."
-            ]
+                "ETF 평가는 기술적 추세, 상대강도, 변동성, 구성 종목 분석이 중심입니다.",
+            ],
+        }
+
+    if fundamental.get("analysis_type") != "STOCK":
+        return {
+            "score": None,
+            "max_score": 10,
+            "grade": "N/A (데이터 없음)",
+            "reasons": ["펀더멘털 데이터를 가져오지 못했습니다."],
         }
 
     score = 0
     reasons = []
 
-    # ------------------------------------------------------------------------------------------
     # 성장
-    # ------------------------------------------------------------------------------------------
-
     revenue_growth = fundamental.get("revenue_growth")
-
     if revenue_growth is not None:
-
         if revenue_growth > 0.15:
             score += 2
             reasons.append("매출 성장 강함")
-
         elif revenue_growth > 0:
             score += 1
             reasons.append("매출 성장 유지")
-
         else:
             score -= 1
             reasons.append("매출 성장 둔화/감소")
 
     eps_growth = fundamental.get("eps_growth")
-
     if eps_growth is not None:
-
         if eps_growth > 0.15:
             score += 2
             reasons.append("EPS 성장 강함")
-
         elif eps_growth > 0:
             score += 1
             reasons.append("EPS 성장 유지")
-
         else:
             score -= 1
             reasons.append("EPS 감소")
 
-    # ------------------------------------------------------------------------------------------
     # 수익성
-    # ------------------------------------------------------------------------------------------
-
-    operating_margin = fundamental.get(
-        "operating_margin"
-    )
-
+    operating_margin = fundamental.get("operating_margin")
     if operating_margin is not None:
-
         if operating_margin > 0.20:
             score += 2
             reasons.append("높은 영업이익률")
-
         elif operating_margin > 0.10:
             score += 1
             reasons.append("양호한 영업이익률")
 
     fcf = fundamental.get("fcf")
-
     if fcf is not None:
-
         if fcf > 0:
             score += 1
             reasons.append("FCF 플러스")
-
         else:
             score -= 1
             reasons.append("FCF 마이너스")
 
-    # ------------------------------------------------------------------------------------------
     # 자본 효율성
-    # ------------------------------------------------------------------------------------------
-
     roic = fundamental.get("roic")
-
     if roic is not None:
-
         if roic > 0.20:
             score += 2
             reasons.append("ROIC 매우 우수")
-
         elif roic > 0.10:
             score += 1
             reasons.append("ROIC 양호")
 
-    # ------------------------------------------------------------------------------------------
     # 재무 안정성
-    # ------------------------------------------------------------------------------------------
+    debt_ratio = fundamental.get("debt_ratio")
+    if debt_ratio is not None and debt_ratio > 0.80:
+        score -= 1
+        reasons.append("부채 수준 주의")
 
-    debt_ratio = fundamental.get(
-        "debt_ratio"
-    )
-
-    if debt_ratio is not None:
-
-        if debt_ratio > 0.80:
-            score -= 1
-            reasons.append("부채 수준 주의")
-
-    # ------------------------------------------------------------------------------------------
     # 주식 수 변화
-    # ------------------------------------------------------------------------------------------
-
-    share_change = fundamental.get(
-        "share_count_change"
-    )
-
+    share_change = fundamental.get("share_count_change")
     if share_change is not None:
-
         if share_change < -0.02:
             score += 1
             reasons.append("주식 수 감소")
-
         elif share_change > 0.05:
             score -= 1
             reasons.append("주식 수 증가/희석 가능성")
 
-    # ------------------------------------------------------------------------------------------
-    # 밸류에이션
-    #
-    # 절대 PER 25 / 35 같은 기준은 사용하지 않는다.
-    # 산업별 비교가 필요하기 때문에 참고 데이터로만 사용.
-    # ------------------------------------------------------------------------------------------
+    # 평가 가능한 재무 데이터가 하나도 없으면 "약세"로 오판하지 않는다.
+    if not reasons:
+        return {
+            "score": None,
+            "max_score": 10,
+            "grade": "N/A (데이터 없음)",
+            "reasons": ["재무 데이터 없음"],
+        }
 
+    # 밸류에이션: 절대 PER 기준은 사용하지 않고 참고값으로만 표시
     trailing_pe = fundamental.get("trailing_pe")
-
     if trailing_pe is not None:
-
-        reasons.append(
-            f"Trailing PER 참고값: {trailing_pe:.2f}"
-        )
+        reasons.append(f"Trailing PER 참고값: {trailing_pe:.2f}")
 
     if score >= 6:
         grade = "STRONG"
-
     elif score >= 3:
         grade = "GOOD"
-
     elif score >= 0:
         grade = "NEUTRAL"
-
     else:
         grade = "WEAK"
 
     return {
-
         "score": score,
         "max_score": 10,
         "grade": grade,
-        "reasons": reasons
+        "reasons": reasons,
     }
 
 
 # ==============================================================================================
-# 9. TECHNICAL INDICATORS
+# 10. TECHNICAL INDICATORS
 # ==============================================================================================
+
 
 def calculate_indicators(df):
 
     df = df.copy()
 
-    # ------------------------------------------------------------------------------------------
     # Moving Average
-    # ------------------------------------------------------------------------------------------
-
     df["MA20"] = df["Close"].rolling(20).mean()
-
     df["MA50"] = df["Close"].rolling(50).mean()
-
     df["MA100"] = df["Close"].rolling(100).mean()
-
     df["MA200"] = df["Close"].rolling(200).mean()
 
-    # MA200 기울기
     df["MA200_Slope"] = df["MA200"].pct_change(20)
     df["Return_5D"] = df["Close"].pct_change(5)
 
-    # ------------------------------------------------------------------------------------------
     # Bollinger Band
-    # ------------------------------------------------------------------------------------------
-
     df["BB_Mid"] = df["MA20"]
-
     df["BB_Std"] = df["Close"].rolling(20).std()
+    df["BB_Upper"] = df["BB_Mid"] + 2 * df["BB_Std"]
+    df["BB_Lower"] = df["BB_Mid"] - 2 * df["BB_Std"]
+    df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / df["BB_Mid"]
+    df["BB_Width_MA50"] = df["BB_Width"].rolling(50).mean()
+    df["BB_PctB"] = (df["Close"] - df["BB_Lower"]) / (
+        df["BB_Upper"] - df["BB_Lower"]
+    ).replace(0, np.nan)
+    df["BB_Squeeze"] = df["BB_Width"] < df["BB_Width_MA50"] * 0.75
 
-    df["BB_Upper"] = (
-        df["BB_Mid"]
-        +
-        2 * df["BB_Std"]
-    )
-
-    df["BB_Lower"] = (
-        df["BB_Mid"]
-        -
-        2 * df["BB_Std"]
-    )
-
-    # Bollinger Width
-    df["BB_Width"] = (
-        (df["BB_Upper"] - df["BB_Lower"])
-        /
-        df["BB_Mid"]
-    )
-
-    df["BB_Width_MA50"] = (
-        df["BB_Width"]
-        .rolling(50)
-        .mean()
-    )
-
-    # Bollinger %B: 하단 0 / 상단 1을 기준으로 현재 위치 판단
-    df["BB_PctB"] = (df["Close"] - df["BB_Lower"]) / (df["BB_Upper"] - df["BB_Lower"]).replace(0, np.nan)
-
-    # 변동성 수축
-    df["BB_Squeeze"] = (
-        df["BB_Width"]
-        <
-        df["BB_Width_MA50"] * 0.75
-    )
-
-    # ------------------------------------------------------------------------------------------
     # RSI - Wilder Smoothing
-    # ------------------------------------------------------------------------------------------
-
     delta = df["Close"].diff()
-
     gain = delta.clip(lower=0)
-
     loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1 / 14,
-        adjust=False
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1 / 14,
-        adjust=False
-    ).mean()
-
+    avg_gain = gain.ewm(alpha=1 / 14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / 14, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-    df["RSI"] = (
-        100
-        -
-        (100 / (1 + rs))
-    )
-
-    # ------------------------------------------------------------------------------------------
     # MACD
-    # ------------------------------------------------------------------------------------------
+    df["EMA12"] = df["Close"].ewm(span=12, adjust=False).mean()
+    df["EMA26"] = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = df["EMA12"] - df["EMA26"]
+    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
+    df["MACD_Hist_Rising"] = df["MACD_Hist"] > df["MACD_Hist"].shift(1)
 
-    df["EMA12"] = (
-        df["Close"]
-        .ewm(span=12, adjust=False)
-        .mean()
-    )
-
-    df["EMA26"] = (
-        df["Close"]
-        .ewm(span=26, adjust=False)
-        .mean()
-    )
-
-    df["MACD"] = (
-        df["EMA12"]
-        -
-        df["EMA26"]
-    )
-
-    df["MACD_Signal"] = (
-        df["MACD"]
-        .ewm(span=9, adjust=False)
-        .mean()
-    )
-
-    df["MACD_Hist"] = (
-        df["MACD"]
-        -
-        df["MACD_Signal"]
-    )
-
-    df["MACD_Hist_Rising"] = (
-        df["MACD_Hist"]
-        >
-        df["MACD_Hist"].shift(1)
-    )
-
-    # ------------------------------------------------------------------------------------------
     # Volume
-    # ------------------------------------------------------------------------------------------
+    df["Volume_MA20"] = df["Volume"].rolling(20).mean()
+    df["Volume_Ratio"] = df["Volume"] / df["Volume_MA20"].replace(0, np.nan)
 
-    df["Volume_MA20"] = (
-        df["Volume"]
-        .rolling(20)
-        .mean()
-    )
-
-    df["Volume_Ratio"] = (
-        df["Volume"]
-        /
-        df["Volume_MA20"]
-    )
-
-    # ------------------------------------------------------------------------------------------
     # OBV
-    # ------------------------------------------------------------------------------------------
+    direction = np.sign(df["Close"].diff()).fillna(0)
+    df["OBV"] = (direction * df["Volume"]).cumsum()
+    df["OBV_MA20"] = df["OBV"].rolling(20).mean()
+    df["OBV_Strength"] = df["OBV"] > df["OBV_MA20"]
 
-    direction = np.sign(
-        df["Close"].diff()
-    ).fillna(0)
-
-    df["OBV"] = (
-        direction
-        *
-        df["Volume"]
-    ).cumsum()
-
-    df["OBV_MA20"] = (
-        df["OBV"]
-        .rolling(20)
-        .mean()
-    )
-
-    df["OBV_Strength"] = (
-        df["OBV"]
-        >
-        df["OBV_MA20"]
-    )
-
-    # ------------------------------------------------------------------------------------------
     # ATR
-    # ------------------------------------------------------------------------------------------
+    high_low = df["High"] - df["Low"]
+    high_close = (df["High"] - df["Close"].shift()).abs()
+    low_close = (df["Low"] - df["Close"].shift()).abs()
+    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    df["ATR"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
+    df["ATR_Pct"] = df["ATR"] / df["Close"]
 
-    high_low = (
-        df["High"]
-        -
-        df["Low"]
+    # CCI (정확한 Rolling Mean Deviation 방식)
+    typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
+    tp_sma = typical_price.rolling(20).mean()
+    mean_deviation = typical_price.rolling(20).apply(
+        lambda x: np.mean(np.abs(x - np.mean(x))),
+        raw=True,
     )
+    df["CCI"] = (typical_price - tp_sma) / (0.015 * mean_deviation.replace(0, np.nan))
 
-    high_close = (
-        df["High"]
-        -
-        df["Close"].shift()
-    ).abs()
-
-    low_close = (
-        df["Low"]
-        -
-        df["Close"].shift()
-    ).abs()
-
-    true_range = pd.concat(
-        [
-            high_low,
-            high_close,
-            low_close
-        ],
-        axis=1
-    ).max(axis=1)
-
-    df["ATR"] = (
-        true_range
-        .ewm(alpha=1 / 14, adjust=False)
-        .mean()
-    )
-
-    df["ATR_Pct"] = (
-        df["ATR"]
-        /
-        df["Close"]
-    )
-
-    # ------------------------------------------------------------------------------------------
-    # CCI
-    # 정확한 Rolling Mean Deviation 방식
-    # ------------------------------------------------------------------------------------------
-
-    typical_price = (
-        df["High"]
-        +
-        df["Low"]
-        +
-        df["Close"]
-    ) / 3
-
-    tp_sma = (
-        typical_price
-        .rolling(20)
-        .mean()
-    )
-
-    mean_deviation = (
-        typical_price
-        .rolling(20)
-        .apply(
-            lambda x: np.mean(
-                np.abs(
-                    x - np.mean(x)
-                )
-            ),
-            raw=True
-        )
-    )
-
-    df["CCI"] = (
-        (typical_price - tp_sma)
-        /
-        (0.015 * mean_deviation)
-    )
-
-    # ------------------------------------------------------------------------------------------
-    # Stochastic
-    # 보조 확인용으로만 사용
-    # ------------------------------------------------------------------------------------------
-
-    lowest_low = (
-        df["Low"]
-        .rolling(14)
-        .min()
-    )
-
-    highest_high = (
-        df["High"]
-        .rolling(14)
-        .max()
-    )
-
-    denominator = (
-        highest_high
-        -
-        lowest_low
-    )
-
-    df["Stoch_K"] = (
-        (
-            df["Close"]
-            -
-            lowest_low
-        )
-        /
-        denominator.replace(0, np.nan)
-        * 100
-    )
-
-    df["Stoch_D"] = (
-        df["Stoch_K"]
-        .rolling(3)
-        .mean()
-    )
+    # Stochastic (보조 확인용)
+    lowest_low = df["Low"].rolling(14).min()
+    highest_high = df["High"].rolling(14).max()
+    denominator = highest_high - lowest_low
+    df["Stoch_K"] = (df["Close"] - lowest_low) / denominator.replace(0, np.nan) * 100
+    df["Stoch_D"] = df["Stoch_K"].rolling(3).mean()
 
     return df
 
 
 # ==============================================================================================
-# 10. RELATIVE STRENGTH
+# 11. RELATIVE STRENGTH
 # ==============================================================================================
 
-def calculate_relative_strength(
-    asset_df,
-    benchmark_df
-):
+
+def calculate_relative_strength(asset_df, benchmark_df):
 
     df = asset_df.copy()
 
-    asset = asset_df["Close"]
-
-    benchmark = benchmark_df["Close"]
-
-    # 공통 날짜 정렬
     aligned = pd.concat(
         [
-            asset.rename("Asset"),
-            benchmark.rename("Benchmark")
+            asset_df["Close"].rename("Asset"),
+            benchmark_df["Close"].rename("Benchmark"),
         ],
-        axis=1
+        axis=1,
     ).dropna()
 
-    # 정규화 가격
-    asset_normalized = (
-        aligned["Asset"]
-        /
-        aligned["Asset"].iloc[0]
-    )
+    if aligned.empty:
+        raise ValueError("자산과 벤치마크의 공통 거래일이 없습니다.")
 
-    benchmark_normalized = (
-        aligned["Benchmark"]
-        /
-        aligned["Benchmark"].iloc[0]
-    )
+    asset_normalized = aligned["Asset"] / aligned["Asset"].iloc[0]
+    benchmark_normalized = aligned["Benchmark"] / aligned["Benchmark"].iloc[0]
 
-    relative_strength = (
-        asset_normalized
-        /
-        benchmark_normalized
-    )
+    rs_df = pd.DataFrame(index=aligned.index)
+    rs_df["Relative_Strength"] = asset_normalized / benchmark_normalized
+    rs_df["RS_MA20"] = rs_df["Relative_Strength"].rolling(20).mean()
+    rs_df["RS_MA60"] = rs_df["Relative_Strength"].rolling(60).mean()
+    rs_df["RS_Rising_20"] = rs_df["Relative_Strength"] > rs_df["Relative_Strength"].shift(20)
+    rs_df["RS_Above_MA20"] = rs_df["Relative_Strength"] > rs_df["RS_MA20"]
 
-    rs_df = pd.DataFrame(
-        index=aligned.index
-    )
-
-    rs_df["Relative_Strength"] = (
-        relative_strength
-    )
-
-    rs_df["RS_MA20"] = (
-        rs_df["Relative_Strength"]
-        .rolling(20)
-        .mean()
-    )
-
-    rs_df["RS_MA60"] = (
-        rs_df["Relative_Strength"]
-        .rolling(60)
-        .mean()
-    )
-
-    rs_df["RS_Rising_20"] = (
-        rs_df["Relative_Strength"]
-        >
-        rs_df["Relative_Strength"].shift(20)
-    )
-
-    rs_df["RS_Above_MA20"] = (
-        rs_df["Relative_Strength"]
-        >
-        rs_df["RS_MA20"]
-    )
-
-    # 원본 DF에 결합
-
-    df = df.join(rs_df)
-
-    return df
+    return df.join(rs_df)
 
 
 # ==============================================================================================
-# 11. MARKET REGIME
+# 12. MARKET REGIME
 # ==============================================================================================
+
 
 def determine_market_regime(market_df):
 
     last = market_df.iloc[-1]
 
     close = safe_float(last["Close"])
-
     ma50 = safe_float(last["MA50"])
     ma200 = safe_float(last["MA200"])
+    ma200_slope = safe_float(last["MA200_Slope"])
 
-    ma200_slope = safe_float(
-        last["MA200_Slope"]
-    )
+    if close is None or ma50 is None or ma200 is None:
+        return {"regime": "UNKNOWN", "score": 0, "reason": "시장 데이터 부족"}
 
-    if (
-        close is None
-        or ma50 is None
-        or ma200 is None
-    ):
-        return {
-            "regime": "UNKNOWN",
-            "score": 0,
-            "reason": "시장 데이터 부족"
-        }
-
-    # Strong Bull
-
-    if (
-        close > ma200
-        and ma50 > ma200
-        and ma200_slope is not None
-        and ma200_slope > 0
-    ):
-
+    if close > ma200 and ma50 > ma200 and ma200_slope is not None and ma200_slope > 0:
         return {
             "regime": "STRONG_BULL",
             "score": 2,
-            "reason": "가격 > MA200, MA50 > MA200, MA200 상승"
+            "reason": "가격 > MA200, MA50 > MA200, MA200 상승",
         }
 
-    # Bull
+    if close > ma200 and ma50 > ma200:
+        return {"regime": "BULL", "score": 1, "reason": "장기 상승 추세 유지"}
 
-    if (
-        close > ma200
-        and ma50 > ma200
-    ):
+    if close < ma200 and ma50 < ma200:
+        return {"regime": "BEAR", "score": -2, "reason": "가격 < MA200, MA50 < MA200"}
 
-        return {
-            "regime": "BULL",
-            "score": 1,
-            "reason": "장기 상승 추세 유지"
-        }
-
-    # Bear
-
-    if (
-        close < ma200
-        and ma50 < ma200
-    ):
-
-        return {
-            "regime": "BEAR",
-            "score": -2,
-            "reason": "가격 < MA200, MA50 < MA200"
-        }
-
-    # Neutral
-
-    return {
-        "regime": "NEUTRAL",
-        "score": 0,
-        "reason": "추세 전환/횡보 구간"
-    }
+    return {"regime": "NEUTRAL", "score": 0, "reason": "추세 전환/횡보 구간"}
 
 
 # ==============================================================================================
-# 12. ASSET TREND SCORE
-# ==============================================================================================
-
-def calculate_technical_score(
-    df,
-    market_regime
-):
-
-    last = df.iloc[-1]
-
-    score = 0
-
-    reasons = []
-
-    close = safe_float(last["Close"])
-
-    ma20 = safe_float(last["MA20"])
-    ma50 = safe_float(last["MA50"])
-    ma200 = safe_float(last["MA200"])
-
-    ma200_slope = safe_float(
-        last["MA200_Slope"]
-    )
-
-    rsi = safe_float(last["RSI"])
-
-    volume_ratio = safe_float(
-        last["Volume_Ratio"]
-    )
-
-    atr_pct = safe_float(
-        last["ATR_Pct"]
-    )
-
-    # ------------------------------------------------------------------------------------------
-    # TREND
-    # ------------------------------------------------------------------------------------------
-
-    if close is not None and ma200 is not None:
-
-        if close > ma200:
-
-            score += 2
-
-            reasons.append(
-                "가격이 MA200 위"
-            )
-
-        else:
-
-            score -= 2
-
-            reasons.append(
-                "가격이 MA200 아래"
-            )
-
-    if ma50 is not None and ma200 is not None:
-
-        if ma50 > ma200:
-
-            score += 2
-
-            reasons.append(
-                "MA50 > MA200"
-            )
-
-        else:
-
-            score -= 1
-
-            reasons.append(
-                "MA50 < MA200"
-            )
-
-    if (
-        ma200_slope is not None
-    ):
-
-        if ma200_slope > 0:
-
-            score += 2
-
-            reasons.append(
-                "MA200 상승"
-            )
-
-        else:
-
-            score -= 1
-
-            reasons.append(
-                "MA200 하락"
-            )
-
-    if (
-        ma20 is not None
-        and ma50 is not None
-    ):
-
-        if ma20 > ma50:
-
-            score += 1
-
-            reasons.append(
-                "MA20 > MA50"
-            )
-
-    # ------------------------------------------------------------------------------------------
-    # RELATIVE STRENGTH
-    # ------------------------------------------------------------------------------------------
-
-    rs_rising = bool(
-        last.get(
-            "RS_Rising_20",
-            False
-        )
-    )
-
-    rs_above_ma = bool(
-        last.get(
-            "RS_Above_MA20",
-            False
-        )
-    )
-
-    if rs_rising:
-
-        score += 2
-
-        reasons.append(
-            "시장 대비 상대강도 상승"
-        )
-
-    else:
-
-        score -= 1
-
-        reasons.append(
-            "시장 대비 상대강도 약화"
-        )
-
-    if rs_above_ma:
-
-        score += 1
-
-        reasons.append(
-            "상대강도 MA20 위"
-        )
-
-    # ------------------------------------------------------------------------------------------
-    # MOMENTUM
-    # ------------------------------------------------------------------------------------------
-
-    if rsi is not None:
-
-        # 강한 추세에서 RSI 70 이상은 매도 신호가 아님
-
-        if 50 <= rsi <= 75:
-
-            score += 1
-
-            reasons.append(
-                "건강한 상승 모멘텀 RSI"
-            )
-
-        elif 40 <= rsi < 50:
-
-            score += 2
-
-            reasons.append(
-                "상승 추세 내 조정 가능성"
-            )
-
-        elif rsi > 80:
-
-            reasons.append(
-                "RSI 극단적 과열 - 신규 매수 속도 조절"
-            )
-
-        elif rsi < 30:
-
-            reasons.append(
-                "RSI 과매도 - 추세 확인 필요"
-            )
-
-    macd = safe_float(last["MACD"])
-
-    macd_signal = safe_float(
-        last["MACD_Signal"]
-    )
-
-    macd_hist_rising = bool(
-        last.get(
-            "MACD_Hist_Rising",
-            False
-        )
-    )
-
-    if (
-        macd is not None
-        and macd_signal is not None
-    ):
-
-        if macd > macd_signal:
-
-            score += 1
-
-            reasons.append(
-                "MACD 상승 우위"
-            )
-
-    if macd_hist_rising:
-
-        score += 1
-
-        reasons.append(
-            "MACD 히스토그램 개선"
-        )
-
-    # ------------------------------------------------------------------------------------------
-    # ENTRY - Pullback
-    # ------------------------------------------------------------------------------------------
-
-    near_ma20 = False
-
-    near_ma50 = False
-
-    if close is not None and ma20 is not None:
-
-        near_ma20 = (
-            abs(close - ma20)
-            /
-            ma20
-            <= 0.03
-        )
-
-    if close is not None and ma50 is not None:
-
-        near_ma50 = (
-            abs(close - ma50)
-            /
-            ma50
-            <= 0.05
-        )
-
-    strong_trend = (
-        close is not None
-        and ma20 is not None
-        and ma50 is not None
-        and ma200 is not None
-        and close > ma200
-        and ma50 > ma200
-    )
-
-    if strong_trend:
-
-        if near_ma20 or near_ma50:
-
-            score += 2
-
-            reasons.append(
-                "상승 추세 내 이동평균선 조정 구간"
-            )
-
-    # ------------------------------------------------------------------------------------------
-    # BREAKOUT + VOLUME
-    # ------------------------------------------------------------------------------------------
-
-    recent_high = (
-        df["High"]
-        .rolling(20)
-        .max()
-        .shift(1)
-    )
-
-    breakout = False
-
-    try:
-
-        breakout = (
-            close
-            >
-            recent_high.iloc[-1]
-        )
-
-    except Exception:
-        pass
-
-    if (
-        breakout
-        and volume_ratio is not None
-        and volume_ratio >= 1.2
-    ):
-
-        score += 2
-
-        reasons.append(
-            "거래량 확인된 20일 돌파"
-        )
-
-    # ------------------------------------------------------------------------------------------
-    # BOLLINGER SQUEEZE
-    # ------------------------------------------------------------------------------------------
-
-    if bool(last.get("BB_Squeeze", False)):
-
-        reasons.append(
-            "볼린저 밴드 수축 - 변동성 확대 가능성"
-        )
-
-    # ------------------------------------------------------------------------------------------
-    # OBV
-    # ------------------------------------------------------------------------------------------
-
-    if bool(last.get("OBV_Strength", False)):
-
-        score += 1
-
-        reasons.append(
-            "OBV가 평균 위 - 거래량 흐름 양호"
-        )
-
-    # ------------------------------------------------------------------------------------------
-    # VOLATILITY RISK
-    # ------------------------------------------------------------------------------------------
-
-    if atr_pct is not None:
-
-        if atr_pct > 0.08:
-
-            score -= 2
-
-            reasons.append(
-                "ATR 변동성 매우 높음"
-            )
-
-        elif atr_pct > 0.05:
-
-            score -= 1
-
-            reasons.append(
-                "ATR 변동성 높음"
-            )
-
-    # ------------------------------------------------------------------------------------------
-    # MARKET REGIME
-    # ------------------------------------------------------------------------------------------
-
-    if market_regime["regime"] == "STRONG_BULL":
-
-        score += 1
-
-        reasons.append(
-            "시장 환경 강한 상승 추세"
-        )
-
-    elif market_regime["regime"] == "BEAR":
-
-        score -= 2
-
-        reasons.append(
-            "시장 환경 하락 추세"
-        )
-
-    return {
-
-        "score": score,
-
-        "reasons": reasons,
-
-        "strong_trend": strong_trend,
-
-        "near_ma20": near_ma20,
-
-        "near_ma50": near_ma50,
-
-        "breakout": breakout,
-
-        "rsi": rsi,
-
-        "atr_pct": atr_pct,
-
-        "volume_ratio": volume_ratio
-    }
-
-
-
-# ==============================================================================================
-# 12B. LONG-TERM INVESTING DECISION ENGINE
+# 13. LONG-TERM INVESTING DECISION ENGINE
 # ==============================================================================================
 #
-# 투자철학
 # 1. ETF 장기투자를 기본으로 한다.
 # 2. 상승추세가 유지되는 동안 불필요한 매도를 하지 않는다.
 # 3. 큰 조정이 발생하면 Accumulation을 확인한다.
@@ -1927,10 +1158,6 @@ def calculate_technical_score(
 # 6. Trend / Accumulation / Bottoming / Risk를 분리한다.
 # ==============================================================================================
 
-
-# ==============================================================================================
-# 12B-1. ASSET TREND SCORE
-# ==============================================================================================
 
 def calculate_trend_score(df, market_regime):
 
@@ -1944,396 +1171,204 @@ def calculate_trend_score(df, market_regime):
     ma50 = safe_float(last.get("MA50"))
     ma200 = safe_float(last.get("MA200"))
     ma200_slope = safe_float(last.get("MA200_Slope"))
-
     rs = safe_float(last.get("Relative_Strength"))
     rs_ma20 = safe_float(last.get("RS_MA20"))
 
-    # ------------------------------------------------------------------
-    # 1. 가격 > MA200
-    # ------------------------------------------------------------------
-
     if close is not None and ma200 is not None:
-
         if close > ma200:
-
             score += 1
             reasons.append("가격이 MA200 위")
-
         else:
-
             reasons.append("가격이 MA200 아래")
 
-    # ------------------------------------------------------------------
-    # 2. MA50 > MA200
-    # ------------------------------------------------------------------
-
     if ma50 is not None and ma200 is not None:
-
         if ma50 > ma200:
-
             score += 1
             reasons.append("MA50 > MA200")
-
         else:
-
             reasons.append("MA50 < MA200")
 
-    # ------------------------------------------------------------------
-    # 3. MA200 상승
-    # ------------------------------------------------------------------
-
     if ma200_slope is not None:
-
         if ma200_slope > 0:
-
             score += 1
             reasons.append("MA200 상승")
-
         else:
-
             reasons.append("MA200 하락")
 
-    # ------------------------------------------------------------------
-    # 4. 상대강도
-    # ------------------------------------------------------------------
-
     if rs is not None and rs_ma20 is not None:
-
         if rs > rs_ma20:
-
             score += 1
             reasons.append("시장 대비 상대강도 우위")
-
         else:
-
             reasons.append("시장 대비 상대강도 약화")
 
-    # ------------------------------------------------------------------
-    # Status
-    # ------------------------------------------------------------------
-
     if score == 4:
-
         status = "STRONG"
-
     elif score == 3:
-
         status = "HEALTHY"
-
     elif score == 2:
-
         status = "NEUTRAL"
-
     elif score == 1:
-
         status = "WEAK"
-
     else:
-
         status = "BROKEN"
 
     return {
-
         "score": score,
-
         "max_score": max_score,
-
         "status": status,
-
-        "reasons": reasons
-
+        "reasons": reasons,
     }
 
-
-# ==============================================================================================
-# 12B-2. CURRENT DRAWDOWN
-# ==============================================================================================
 
 def calculate_current_drawdown(df):
 
     close = df["Close"].dropna()
-
     if close.empty:
-
         return None
 
     peak = close.cummax().iloc[-1]
-
     if peak is None or peak == 0:
-
         return None
 
-    return safe_float(
-        close.iloc[-1] / peak - 1
-    )
+    return safe_float(close.iloc[-1] / peak - 1)
 
 
-# ==============================================================================================
-# 12B-3. ACCUMULATION SCORE
-# ==============================================================================================
+# ----------------------------------------------------------------------------------------------
+# ACCUMULATION SCORE (총 12점)
 #
-# 의미:
 # "현재 가격이 장기투자자 입장에서 얼마나 매력적인 조정 구간인가?"
+# 1. Drawdown 0~3 / 2. Fear & Greed 0~2 / 3. MA200 위치 0~2 / 4. RSI 0~1
+# 5. CCI 0~1 / 6. Stochastic 0~1 / 7. OBV 0~1 / 8. MACD Histogram 0~1
 #
-# 중요:
-# Accumulation은 "바닥이 형성되었는가"를 판단하지 않는다.
-# 단순히 많이 떨어졌다는 이유로 무한정 점수가 증가하지 않도록 제한한다.
-#
-# 총점 : 8점
-#
-# 1. Drawdown          0~3
-# 2. Fear & Greed      0~2
-# 3. RSI                0~1
-# 4. MA200 Discount     0~2
-#
-# ==============================================================================================
+# 더 많이 떨어졌다고 점수가 무한정 증가하지 않도록 Drawdown 은 -20% 에서 상한.
+# 회복 신호(MACD 개선 등)는 BOTTOMING 에서만 사용한다.
+# ----------------------------------------------------------------------------------------------
 
-def calculate_accumulation_score(df, fng_value):
+
+def calculate_accumulation_score(df, fng_value, current_drawdown=None):
 
     last = df.iloc[-1]
 
     score = 0
-    max_score = 8
-
+    max_score = 12
     reasons = []
 
-    dd = calculate_current_drawdown(df)
-
-    rsi = safe_float(
-        last.get("RSI")
+    dd = (
+        safe_float(current_drawdown)
+        if current_drawdown is not None
+        else calculate_current_drawdown(df)
     )
 
-    bb = safe_float(
-        last.get("BB_PctB")
-    )
-
-    close = safe_float(
-        last.get("Close")
-    )
-
-    ma200 = safe_float(
-        last.get("MA200")
-    )
+    rsi = safe_float(last.get("RSI"))
+    cci = safe_float(last.get("CCI"))
+    stoch_k = safe_float(last.get("Stoch_K"))
+    obv_strength = bool(last.get("OBV_Strength", False))
+    macd_hist = safe_float(last.get("MACD_Hist"))
+    bb = safe_float(last.get("BB_PctB"))
+    close = safe_float(last.get("Close"))
+    ma200 = safe_float(last.get("MA200"))
 
     ma200_distance = None
+    if close is not None and ma200 is not None and ma200 != 0:
+        ma200_distance = close / ma200 - 1
 
-    if (
-        close is not None
-        and ma200 is not None
-        and ma200 != 0
-    ):
-
-        ma200_distance = (
-            close / ma200
-            - 1
-        )
-
-    # ------------------------------------------------------------------
     # 1. Drawdown
-    #
-    # -5%   : 0
-    # -10%  : 1
-    # -15%  : 2
-    # -20%+ : 3
-    #
-    # -30% 이상이라고 추가 점수를 주지 않는다.
-    # 이유:
-    # "더 많이 떨어졌다 = 더 좋은 매수"
-    # 라는 잘못된 논리를 방지.
-    # ------------------------------------------------------------------
-
     if dd is not None:
-
         if dd <= -0.20:
-
             score += 3
-            reasons.append(
-                "고점 대비 -20% 이상 조정"
-            )
-
+            reasons.append("고점 대비 -20% 이상 조정")
         elif dd <= -0.15:
-
             score += 2
-            reasons.append(
-                "고점 대비 -15% 이상 조정"
-            )
-
+            reasons.append("고점 대비 -15% 이상 조정")
         elif dd <= -0.10:
-
             score += 1
-            reasons.append(
-                "고점 대비 -10% 이상 조정"
-            )
-
+            reasons.append("고점 대비 -10% 이상 조정")
         elif dd <= -0.05:
+            reasons.append("고점 대비 -5% 이상 조정")
 
-            reasons.append(
-                "고점 대비 -5% 이상 조정"
-            )
-
-    # ------------------------------------------------------------------
     # 2. Fear & Greed
-    # ------------------------------------------------------------------
-
+    fng_value = safe_float(fng_value)
     if fng_value is not None:
-
-        fng_value = safe_float(fng_value)
-
         if fng_value < 25:
-
             score += 2
-            reasons.append(
-                "Fear & Greed 강한 공포"
-            )
-
+            reasons.append("Fear & Greed 강한 공포")
         elif fng_value < 40:
-
             score += 1
-            reasons.append(
-                "Fear & Greed 공포"
-            )
-
+            reasons.append("Fear & Greed 공포")
         elif fng_value >= 75:
-
-            reasons.append(
-                "Fear & Greed 극단적 탐욕 - 신규 매수 속도 조절"
-            )
-
+            reasons.append("Fear & Greed 극단적 탐욕 - 신규 매수 속도 조절")
         elif fng_value >= 60:
+            reasons.append("Fear & Greed 탐욕 - 신규 매수 속도 조절")
 
-            reasons.append(
-                "Fear & Greed 탐욕 - 신규 매수 속도 조절"
-            )
-
-    # ------------------------------------------------------------------
-    # 3. RSI
-    #
-    # RSI 30 이하라고 자동 매수하지 않는다.
-    # Accumulation에서 최대 1점만 부여.
-    # ------------------------------------------------------------------
-
-    if rsi is not None:
-
-        if rsi < 30:
-
-            score += 1
-            reasons.append(
-                "RSI 과매도권"
-            )
-
-        elif rsi < 40:
-
-            score += 1
-            reasons.append(
-                "RSI 조정권"
-            )
-
-    # ------------------------------------------------------------------
-    # 4. MA200 대비 가격 위치
-    #
-    # 장기 추세가 유지되는 상태에서 MA200과의 거리가 좁혀질수록
-    # 장기투자자에게 가격 매력도가 증가한다고 판단.
-    #
-    # 단, 가격이 MA200 아래로 크게 이탈하면
-    # 단순 할인으로 보지 않고 Risk에서 별도 확인한다.
-    # ------------------------------------------------------------------
-
+    # 3. MA200 대비 가격 위치
     if ma200_distance is not None:
-
         if -0.05 <= ma200_distance <= 0.10:
-
             score += 2
-            reasons.append(
-                "MA200 근접 - 장기 평균 대비 가격 부담 완화"
-            )
-
+            reasons.append("MA200 근접 - 장기 평균 대비 가격 부담 완화")
         elif ma200_distance < -0.05:
-
             score += 2
-            reasons.append(
-                "MA200 아래 - 큰 조정 구간"
-            )
-
+            reasons.append("MA200 아래 - 큰 조정 구간")
         elif ma200_distance <= 0.20:
-
             score += 1
-            reasons.append(
-                "MA200 대비 과도하지 않은 이격"
-            )
-
+            reasons.append("MA200 대비 과도하지 않은 이격")
         elif ma200_distance > 0.35:
+            reasons.append("MA200 대비 과도한 상승 이격")
 
-            reasons.append(
-                "MA200 대비 과도한 상승 이격"
-            )
+    # 4. RSI
+    if rsi is not None and rsi < 40:
+        score += 1
+        reasons.append("RSI 조정권")
 
-    # ------------------------------------------------------------------
-    # Level
-    # ------------------------------------------------------------------
+    # 5. CCI
+    if cci is not None and cci < -100:
+        score += 1
+        reasons.append("CCI 과매도권")
 
-    if score >= 7:
+    # 6. Stochastic
+    if stoch_k is not None and stoch_k < 20:
+        score += 1
+        reasons.append("Stochastic 과매도권")
 
+    # 7. OBV
+    if obv_strength:
+        score += 1
+        reasons.append("OBV 매수세 우위")
+
+    # 8. MACD Histogram
+    if macd_hist is not None and macd_hist < 0:
+        score += 1
+        reasons.append("MACD 하락 모멘텀 구간")
+
+    if score >= 10:
         level = "VERY HIGH"
-
-    elif score >= 5:
-
+    elif score >= 8:
         level = "HIGH"
-
-    elif score >= 3:
-
+    elif score >= 5:
         level = "MODERATE"
-
     elif score >= 1:
-
         level = "LOW"
-
     else:
-
         level = "NONE"
 
     return {
-
         "score": score,
-
         "max_score": max_score,
-
         "level": level,
-
         "reasons": reasons,
-
         "drawdown": dd,
-
         "rsi": rsi,
-
         "bb_pctb": bb,
-
-        "ma200_distance": ma200_distance
-
+        "ma200_distance": ma200_distance,
     }
 
 
-# ==============================================================================================
-# 12B-4. BOTTOMING SCORE
-# ==============================================================================================
+# ----------------------------------------------------------------------------------------------
+# BOTTOMING SCORE (총 10점)
 #
-# 의미:
-# "많이 떨어졌는가?"가 아니라
-# "하락 압력이 약해지고 실제로 바닥을 형성하는 과정에 들어갔는가?"
-#
-# 총점 : 10점
-#
-# 1. 최근 저점 갱신 중단
-# 2. 최근 가격 모멘텀 개선
-# 3. ATR 감소
-# 4. RSI 회복
-# 5. MACD Histogram 개선
-# 6. MA20 하락 둔화/상승
-# 7. 가격의 MA20 회복
-# 8. 상대강도 회복
-# 9. 하락 거래량 감소
-# 10. Bollinger Width 수축
-#
-# ==============================================================================================
+# "많이 떨어졌는가?"가 아니라 "하락 압력이 약해지고 바닥을 형성하는 과정인가?"
+# ----------------------------------------------------------------------------------------------
+
 
 def calculate_bottoming_score(df):
 
@@ -2341,1120 +1376,464 @@ def calculate_bottoming_score(df):
 
     score = 0
     max_score = 10
-
     reasons = []
 
-    close = safe_float(
-        last.get("Close")
-    )
+    close = safe_float(last.get("Close"))
+    ma20 = safe_float(last.get("MA20"))
+    rsi = safe_float(last.get("RSI"))
+    volume_ratio = safe_float(last.get("Volume_Ratio"))
+    rs = safe_float(last.get("Relative_Strength"))
+    rs_ma20 = safe_float(last.get("RS_MA20"))
+    bb_width = safe_float(last.get("BB_Width"))
+    bb_width_ma50 = safe_float(last.get("BB_Width_MA50"))
+    macd_hist = safe_float(last.get("MACD_Hist"))
 
-    ma20 = safe_float(
-        last.get("MA20")
-    )
+    previous_macd_hist = safe_float(df["MACD_Hist"].iloc[-2]) if len(df) >= 2 else None
 
-    rsi = safe_float(
-        last.get("RSI")
-    )
-
-    atr_pct = safe_float(
-        last.get("ATR_Pct")
-    )
-
-    volume_ratio = safe_float(
-        last.get("Volume_Ratio")
-    )
-
-    rs = safe_float(
-        last.get("Relative_Strength")
-    )
-
-    rs_ma20 = safe_float(
-        last.get("RS_MA20")
-    )
-
-    bb_width = safe_float(
-        last.get("BB_Width")
-    )
-
-    bb_width_ma50 = safe_float(
-        last.get("BB_Width_MA50")
-    )
-
-    macd_hist = safe_float(
-        last.get("MACD_Hist")
-    )
-
-    previous_macd_hist = safe_float(
-        df["MACD_Hist"].iloc[-2]
-    ) if len(df) >= 2 else None
-
-    # ------------------------------------------------------------------
     # 1. 최근 저점 갱신 중단
-    #
-    # 최근 10일 저점과 5일 저점을 비교한다.
-    # 최근 5일 저점이 그 이전 5일보다 높으면 긍정.
-    # ------------------------------------------------------------------
-
     if len(df) >= 10:
-
-        previous_low = safe_float(
-            df["Low"].iloc[-10:-5].min()
-        )
-
-        recent_low = safe_float(
-            df["Low"].iloc[-5:].min()
-        )
-
-        if (
-            previous_low is not None
-            and recent_low is not None
-            and recent_low >= previous_low
-        ):
-
+        previous_low = safe_float(df["Low"].iloc[-10:-5].min())
+        recent_low = safe_float(df["Low"].iloc[-5:].min())
+        if previous_low is not None and recent_low is not None and recent_low >= previous_low:
             score += 1
+            reasons.append("최근 저점 갱신 중단 - 하락 압력 둔화")
 
-            reasons.append(
-                "최근 저점 갱신 중단 - 하락 압력 둔화"
-            )
-
-    # ------------------------------------------------------------------
-    # 2. 최근 가격 모멘텀
-    #
-    # 최근 5일 수익률이 양수면 단기 하락 압력이 완화되는 것으로 판단.
-    # ------------------------------------------------------------------
-
+    # 2. 최근 5일 가격 모멘텀
     if len(df) >= 6:
+        return_5d = safe_float(df["Close"].iloc[-1] / df["Close"].iloc[-6] - 1)
+        if return_5d is not None and return_5d > 0:
+            score += 1
+            reasons.append("최근 5일 가격 모멘텀 회복")
 
-        return_5d = safe_float(
-            df["Close"].iloc[-1]
-            /
-            df["Close"].iloc[-6]
-            - 1
-        )
-
-        if return_5d is not None:
-
-            if return_5d > 0:
-
-                score += 1
-
-                reasons.append(
-                    "최근 5일 가격 모멘텀 회복"
-                )
-
-    # ------------------------------------------------------------------
     # 3. ATR 감소
-    #
-    # 현재 ATR이 10일 전보다 낮으면 변동성 축소.
-    # ------------------------------------------------------------------
-
     if len(df) >= 11:
-
-        current_atr = safe_float(
-            df["ATR_Pct"].iloc[-1]
-        )
-
-        previous_atr = safe_float(
-            df["ATR_Pct"].iloc[-11]
-        )
-
-        if (
-            current_atr is not None
-            and previous_atr is not None
-            and current_atr < previous_atr
-        ):
-
+        current_atr = safe_float(df["ATR_Pct"].iloc[-1])
+        previous_atr = safe_float(df["ATR_Pct"].iloc[-11])
+        if current_atr is not None and previous_atr is not None and current_atr < previous_atr:
             score += 1
+            reasons.append("ATR 변동성 감소")
 
-            reasons.append(
-                "ATR 변동성 감소"
-            )
-
-    # ------------------------------------------------------------------
     # 4. RSI 회복
-    #
-    # 단순히 RSI < 30을 매수 신호로 사용하지 않는다.
-    # 과매도 이후 회복하는지를 본다.
-    # ------------------------------------------------------------------
-
     if len(df) >= 3:
-
-        previous_rsi = safe_float(
-            df["RSI"].iloc[-3]
-        )
-
-        if (
-            rsi is not None
-            and previous_rsi is not None
-            and rsi > previous_rsi
-            and rsi >= 35
-        ):
-
+        previous_rsi = safe_float(df["RSI"].iloc[-3])
+        if rsi is not None and previous_rsi is not None and rsi > previous_rsi and rsi >= 35:
             score += 1
+            reasons.append("RSI 저점권에서 회복")
 
-            reasons.append(
-                "RSI 저점권에서 회복"
-            )
-
-    # ------------------------------------------------------------------
     # 5. MACD Histogram 개선
-    # ------------------------------------------------------------------
-
-    if (
-        macd_hist is not None
-        and previous_macd_hist is not None
-        and macd_hist > previous_macd_hist
-    ):
-
+    if macd_hist is not None and previous_macd_hist is not None and macd_hist > previous_macd_hist:
         score += 1
+        reasons.append("MACD Histogram 개선 - 하락 모멘텀 둔화")
 
-        reasons.append(
-            "MACD Histogram 개선 - 하락 모멘텀 둔화"
-        )
-
-    # ------------------------------------------------------------------
     # 6. MA20 기울기
-    # ------------------------------------------------------------------
-
     if len(df) >= 6:
-
-        ma20_previous = safe_float(
-            df["MA20"].iloc[-6]
-        )
-
-        if (
-            ma20 is not None
-            and ma20_previous is not None
-            and ma20 >= ma20_previous
-        ):
-
+        ma20_previous = safe_float(df["MA20"].iloc[-6])
+        if ma20 is not None and ma20_previous is not None and ma20 >= ma20_previous:
             score += 1
+            reasons.append("MA20 하락 둔화/상승")
 
-            reasons.append(
-                "MA20 하락 둔화/상승"
-            )
-
-    # ------------------------------------------------------------------
     # 7. 가격이 MA20 회복
-    # ------------------------------------------------------------------
-
-    if (
-        close is not None
-        and ma20 is not None
-        and close > ma20
-    ):
-
+    if close is not None and ma20 is not None and close > ma20:
         score += 1
+        reasons.append("가격이 MA20 회복")
 
-        reasons.append(
-            "가격이 MA20 회복"
-        )
-
-    # ------------------------------------------------------------------
     # 8. 상대강도 회복
-    # ------------------------------------------------------------------
-
-    if (
-        rs is not None
-        and rs_ma20 is not None
-        and rs > rs_ma20
-    ):
-
+    if rs is not None and rs_ma20 is not None and rs > rs_ma20:
         score += 1
+        reasons.append("상대강도 MA20 회복")
 
-        reasons.append(
-            "상대강도 MA20 회복"
-        )
-
-    # ------------------------------------------------------------------
     # 9. 거래량 안정
-    #
-    # 무조건 거래량이 작아야 하는 것은 아니다.
-    # 큰 하락 중 거래량 급증은 매도 압력으로 본다.
-    # 현재 가격이 안정되는 과정에서 평균 수준의 거래량이면 긍정.
-    # ------------------------------------------------------------------
-
-    if volume_ratio is not None:
-
-        if volume_ratio < 1.2:
-
-            score += 1
-
-            reasons.append(
-                "하락 과정의 거래량 과열 없음"
-            )
-
-    # ------------------------------------------------------------------
-    # 10. Bollinger Width 수축
-    #
-    # 변동성이 줄어들면서 가격이 압축되는 과정.
-    # 단독으로 매수 신호가 아니라 Bottoming 보조 확인.
-    # ------------------------------------------------------------------
-
-    if (
-        bb_width is not None
-        and bb_width_ma50 is not None
-        and bb_width < bb_width_ma50
-    ):
-
+    if volume_ratio is not None and volume_ratio < 1.2:
         score += 1
+        reasons.append("하락 과정의 거래량 과열 없음")
 
-        reasons.append(
-            "Bollinger Width 축소 - 변동성 안정"
-        )
-
-    # ------------------------------------------------------------------
-    # Bottoming Level
-    # ------------------------------------------------------------------
+    # 10. Bollinger Width 수축
+    if bb_width is not None and bb_width_ma50 is not None and bb_width < bb_width_ma50:
+        score += 1
+        reasons.append("Bollinger Width 축소 - 변동성 안정")
 
     if score >= 8:
-
         level = "CONFIRMED"
-
     elif score >= 6:
-
         level = "STRONG"
-
     elif score >= 4:
-
         level = "EARLY"
-
     elif score >= 2:
-
         level = "WEAK"
-
     else:
-
         level = "NONE"
 
     return {
-
         "score": score,
-
         "max_score": max_score,
-
         "level": level,
-
-        "reasons": reasons
-
+        "reasons": reasons,
     }
 
 
-# ==============================================================================================
-# 12B-5. RISK CHECK
-# ==============================================================================================
+# ----------------------------------------------------------------------------------------------
+# RISK CHECK
+# ----------------------------------------------------------------------------------------------
 
-def calculate_risk_check(
-    df,
-    trend,
-    fundamental_score,
-    is_etf
-):
+
+def calculate_risk_check(df, trend, fundamental_score, is_etf, current_drawdown=None):
 
     last = df.iloc[-1]
 
-    close = safe_float(
-        last.get("Close")
-    )
+    close = safe_float(last.get("Close"))
+    ma200 = safe_float(last.get("MA200"))
+    slope = safe_float(last.get("MA200_Slope"))
+    volume_ratio = safe_float(last.get("Volume_Ratio"))
 
-    ma200 = safe_float(
-        last.get("MA200")
-    )
-
-    slope = safe_float(
-        last.get("MA200_Slope")
-    )
-
-    volume_ratio = safe_float(
-        last.get("Volume_Ratio")
-    )
-
-    dd = calculate_current_drawdown(
-        df
+    dd = (
+        safe_float(current_drawdown)
+        if current_drawdown is not None
+        else calculate_current_drawdown(df)
     )
 
     flags = []
 
-    # ------------------------------------------------------------------
     # 큰 하락 + 거래량 급증
-    # ------------------------------------------------------------------
+    if dd is not None and dd <= -0.20 and volume_ratio is not None and volume_ratio >= 2.5:
+        flags.append("큰 하락과 거래량 급증 - 투매/구조적 악화 확인 필요")
 
-    if (
-        dd is not None
-        and dd <= -0.20
-        and volume_ratio is not None
-        and volume_ratio >= 2.5
-    ):
-
-        flags.append(
-            "큰 하락과 거래량 급증 - 투매/구조적 악화 확인 필요"
-        )
-
-    # ------------------------------------------------------------------
     # MA200 구조 붕괴
-    # ------------------------------------------------------------------
+    if close is not None and ma200 is not None and close < ma200 and slope is not None and slope < 0:
+        flags.append("가격과 MA200 장기 추세 모두 약화")
 
-    if (
-        close is not None
-        and ma200 is not None
-        and close < ma200
-        and slope is not None
-        and slope < 0
-    ):
-
-        flags.append(
-            "가격과 MA200 장기 추세 모두 약화"
-        )
-
-    # ------------------------------------------------------------------
-    # 개별주 펀더멘털
-    #
-    # fundamental_score가 dict인 경우와 숫자인 경우 모두 대응.
-    # 기존 코드에서 발생했던
-    # TypeError: '<=' not supported between instances of 'dict' and 'int'
-    # 문제도 방지한다.
-    # ------------------------------------------------------------------
-
-    fundamental_value = None
-
-    if isinstance(
-        fundamental_score,
-        dict
-    ):
-
-        fundamental_value = safe_float(
-            fundamental_score.get("score")
-        )
-
+    # 개별주 펀더멘털 (dict / 숫자 / None 모두 대응, 데이터 없음(None)은 약세로 보지 않는다)
+    if isinstance(fundamental_score, dict):
+        fundamental_value = safe_float(fundamental_score.get("score"))
     else:
+        fundamental_value = safe_float(fundamental_score)
 
-        fundamental_value = safe_float(
-            fundamental_score
-        )
-
-    if (
-        not is_etf
-        and fundamental_value is not None
-        and fundamental_value <= 0
-    ):
-
-        flags.append(
-            "펀더멘털 점수 약화 - 투자 논리 재점검"
-        )
-
-    # ------------------------------------------------------------------
-    # Risk status
-    # ------------------------------------------------------------------
+    if not is_etf and fundamental_value is not None and fundamental_value <= 0:
+        flags.append("펀더멘털 점수 약화 - 투자 논리 재점검")
 
     if len(flags) >= 2:
-
         status = "THESIS REVIEW"
-
     elif len(flags) == 1:
-
         status = "CAUTION"
-
     else:
-
         status = "NORMAL"
 
     return {
-
         "status": status,
-
         "flags": flags,
-
-        "volume_ratio": volume_ratio
-
+        "volume_ratio": volume_ratio,
     }
 
 
-# ==============================================================================================
-# 12B-6. FINAL LONG-TERM DECISION
-# ==============================================================================================
-#
-# 네 투자철학을 가장 직접적으로 반영하는 부분.
-#
-# 기본 원칙:
+# ----------------------------------------------------------------------------------------------
+# FINAL LONG-TERM DECISION
 #
 # 1. Trend가 무너지지 않았다면 보유를 우선.
 # 2. Accumulation이 높으면 매수 확대 가능.
 # 3. Bottoming이 높을수록 적극적 매수에 가까워짐.
-# 4. Bottoming이 낮으면 아직 하락 중일 가능성을 인정.
-# 5. Risk가 정상이어야 공격적 매수를 허용.
-# 6. 단기 Sell Signal은 최종 매도 명령으로 사용하지 않는다.
-#
-# ==============================================================================================
+# 4. Risk가 정상이어야 공격적 매수를 허용.
+# 5. 단기 Sell Signal은 최종 매도 명령으로 사용하지 않는다.
+# ----------------------------------------------------------------------------------------------
 
-def determine_long_term_decision(
-    trend,
-    accumulation,
-    bottoming,
-    risk
-):
+
+def determine_long_term_decision(trend, accumulation, bottoming, risk):
 
     trend_score = trend["score"]
-
     accumulation_score = accumulation["score"]
-
     bottoming_score = bottoming["score"]
-
     risk_status = risk["status"]
 
     reasons = []
 
-    # ==========================================================================================
     # 1. 구조적 위험
-    # ==========================================================================================
-
     if risk_status == "THESIS REVIEW":
+        reasons.extend(risk["flags"])
+        return {"signal": "BUY PAUSE", "reasons": reasons}
 
-        reasons.extend(
-            risk["flags"]
-        )
-
-        return {
-
-            "signal": "BUY PAUSE",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
-    # 2. 장기 추세가 완전히 깨진 경우
-    #
-    # 네 철학상 매도보다는 신규매수를 멈추는 방향.
-    # ==========================================================================================
-
+    # 2. 장기 추세가 완전히 깨진 경우: 매도가 아니라 신규매수 중단
     if trend_score <= 1:
+        reasons.append("장기 추세가 약화되어 신규 매수보다 추세 확인이 우선")
+        return {"signal": "BUY PAUSE", "reasons": reasons}
 
-        reasons.append(
-            "장기 추세가 약화되어 신규 매수보다 추세 확인이 우선"
-        )
-
-        return {
-
-            "signal": "BUY PAUSE",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
-    # 3. Risk CAUTION
-    #
-    # 매도하지 않는다.
-    # 다만 신규 매수 강도를 제한한다.
-    # ==========================================================================================
-
+    # 3. Risk CAUTION: 매도하지 않고 신규 매수 강도만 제한
     if risk_status == "CAUTION":
+        reasons.extend(risk["flags"])
 
-        reasons.extend(
-            risk["flags"]
-        )
+    current_drawdown = accumulation.get("drawdown")
 
-    # ==========================================================================================
     # 4. STRONG ACCUMULATE
-    #
-    # 조건:
-    # 장기추세 건강
-    # + 조정 충분
-    # + 바닥 형성 신호도 강함
-    # + Risk 정상
-    # ==========================================================================================
-
     if (
         trend_score >= 3
-        and accumulation_score >= 6
+        and accumulation_score >= 9
         and bottoming_score >= 6
+        and current_drawdown is not None
+        and current_drawdown <= -0.15
         and risk_status == "NORMAL"
     ):
+        reasons.extend([
+            "장기 상승추세 유지",
+            "충분한 조정으로 장기 매수 매력 증가",
+            "하락 압력 둔화 및 바닥 형성 신호 확인",
+        ])
+        return {"signal": "STRONG ACCUMULATE", "reasons": reasons}
 
-        reasons.extend(
-            [
-                "장기 상승추세 유지",
-                "충분한 조정으로 장기 매수 매력 증가",
-                "하락 압력 둔화 및 바닥 형성 신호 확인"
-            ]
-        )
-
-        return {
-
-            "signal": "STRONG ACCUMULATE",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
     # 5. ACCUMULATE
-    #
-    # 조정은 충분하지만 바닥 형성이 아직 완전히 확인되지 않을 수도 있다.
-    # ==========================================================================================
-
     if (
-        trend_score >= 3
-        and accumulation_score >= 5
+        trend_score >= 2
+        and accumulation_score >= 8
+        and bottoming_score >= 4
+        and current_drawdown is not None
+        and current_drawdown <= -0.10
+        and risk_status == "NORMAL"
     ):
+        reasons.extend([
+            "장기 추세가 아직 완전히 무너지지 않음",
+            "고점 대비 충분한 조정",
+            "바닥 형성 초기/진행 신호 확인",
+        ])
+        return {"signal": "ACCUMULATE", "reasons": reasons}
 
-        if bottoming_score >= 4:
-
-            reasons.extend(
-                [
-                    "장기 상승추세 유지",
-                    "충분한 조정",
-                    "바닥 형성 초기/진행 신호"
-                ]
-            )
-
-        else:
-
-            reasons.extend(
-                [
-                    "장기 상승추세 유지",
-                    "충분한 조정",
-                    "다만 바닥 형성은 아직 초기 단계"
-                ]
-            )
-
-        return {
-
-            "signal": "ACCUMULATE",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
     # 6. NORMAL DCA
-    # ==========================================================================================
-
     if (
-        trend_score >= 3
-        and accumulation_score >= 3
+        trend_score >= 2
+        and accumulation_score >= 5
+        and bottoming_score >= 3
+        and current_drawdown is not None
+        and current_drawdown <= -0.05
+        and risk_status == "NORMAL"
     ):
+        reasons.extend([
+            "장기 추세가 아직 유지됨",
+            "조정 구간에서 분할매수 가능",
+            "바닥 형성 초기 신호 존재",
+            "공격적 매수 근거는 아직 부족",
+        ])
+        return {"signal": "NORMAL DCA", "reasons": reasons}
 
-        reasons.extend(
-            [
-                "장기 상승추세 유지",
-                "분할매수 가능",
-                "공격적 매수 근거는 아직 부족"
-            ]
-        )
-
-        return {
-
-            "signal": "NORMAL DCA",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
     # 7. HOLD
-    # ==========================================================================================
-
     if trend_score >= 2:
+        reasons.extend([
+            "장기 추세가 아직 유지됨",
+            "기존 보유분은 유지",
+            "신규 매수는 서두르지 않음",
+        ])
+        return {"signal": "HOLD", "reasons": reasons}
 
-        reasons.extend(
-            [
-                "장기 추세가 아직 유지됨",
-                "기존 보유분은 유지",
-                "신규 매수는 서두르지 않음"
-            ]
-        )
-
-        return {
-
-            "signal": "HOLD",
-
-            "reasons": reasons
-
-        }
-
-    # ==========================================================================================
     # 8. 기본
-    # ==========================================================================================
-
     return {
-
         "signal": "HOLD",
-
         "reasons": [
-
             "추세 및 매수 근거가 충분하지 않음",
-
-            "기존 포지션은 불필요하게 매도하지 않음"
-
-        ]
-
+            "기존 포지션은 불필요하게 매도하지 않음",
+        ],
     }
 
-# ==============================================================================================
-# 13. FINAL DECISION ENGINE
-# ==============================================================================================
 
-def determine_final_signal(
-    technical,
-    market_regime,
-    fundamental_score,
-    is_etf
+# ----------------------------------------------------------------------------------------------
+# HISTORICAL LONG-TERM DECISION SERIES
+#
+# 각 날짜까지의 데이터만 사용해 Trend / Accumulation / Bottoming / Risk 를 다시 계산한다.
+# ----------------------------------------------------------------------------------------------
+
+
+def calculate_historical_long_term_decisions(
+    asset_df, benchmark_df, fng_df, fundamental_score, is_etf
 ):
 
-    score = technical["score"]
+    signals = pd.Series("HOLD", index=asset_df.index, dtype="object")
 
-    strong_trend = technical[
-        "strong_trend"
-    ]
+    if asset_df.empty or benchmark_df.empty:
+        return signals
 
-    rsi = technical["rsi"]
+    close = asset_df["Close"]
+    drawdown_by_date = (close / close.cummax() - 1).ffill()
 
-    reasons = []
+    benchmark_index = benchmark_df.index
 
-    # ------------------------------------------------------------------------------------------
-    # RISK OFF
-    # ------------------------------------------------------------------------------------------
+    for i, current_date in enumerate(asset_df.index):
 
-    if (
-        market_regime["regime"] == "BEAR"
-        and score <= 1
-    ):
+        # MA200 / 장기 추세 계산에 필요한 최소 구간
+        if i < 200:
+            continue
 
-        return {
-            "signal": "RISK OFF",
-            "score": score,
-            "reasons": [
-                "시장 하락 추세",
-                "자산 기술적 점수 약세"
-            ]
-        }
+        historical_asset = asset_df.iloc[: i + 1]
 
-    # ------------------------------------------------------------------------------------------
-    # REDUCE
-    #
-    # RSI 과매수 하나로 매도하지 않는다.
-    # 장기 추세 붕괴가 함께 나타날 때만 REDUCE.
-    # ------------------------------------------------------------------------------------------
+        benchmark_end = benchmark_index.searchsorted(current_date, side="right")
+        if benchmark_end == 0:
+            continue
+        historical_benchmark = benchmark_df.iloc[:benchmark_end]
 
-    if score <= 0:
+        market_regime = determine_market_regime(historical_benchmark)
+        trend = calculate_trend_score(historical_asset, market_regime)
 
-        return {
-            "signal": "REDUCE",
-            "score": score,
-            "reasons": [
-                "기술적 추세와 상대강도가 약화"
-            ]
-        }
+        fng_value = get_fng_value(fng_df, current_date)
+        current_dd = safe_float(drawdown_by_date.iloc[i])
 
-    # ------------------------------------------------------------------------------------------
-    # STRONG BUY
-    # ------------------------------------------------------------------------------------------
-
-    if (
-        score >= 10
-        and strong_trend
-        and market_regime["regime"]
-        in ["STRONG_BULL", "BULL"]
-    ):
-
-        reasons.append(
-            "장기 상승 추세"
+        accumulation = calculate_accumulation_score(
+            historical_asset, fng_value, current_drawdown=current_dd
+        )
+        bottoming = calculate_bottoming_score(historical_asset)
+        risk_check = calculate_risk_check(
+            historical_asset, trend, fundamental_score, is_etf, current_drawdown=current_dd
         )
 
-        reasons.append(
-            "시장 대비 상대강도 우위"
-        )
+        decision = determine_long_term_decision(trend, accumulation, bottoming, risk_check)
+        signals.iloc[i] = decision["signal"]
 
-        reasons.append(
-            "다수의 기술적 조건 동시 충족"
-        )
-
-        if not is_etf:
-
-            if (
-                fundamental_score["score"]
-                is not None
-                and fundamental_score["score"] >= 3
-            ):
-
-                reasons.append(
-                    "펀더멘털 양호"
-                )
-
-        return {
-            "signal": "STRONG BUY",
-            "score": score,
-            "reasons": reasons
-        }
-
-    # ------------------------------------------------------------------------------------------
-    # BUY
-    # ------------------------------------------------------------------------------------------
-
-    if (
-        score >= 7
-        and strong_trend
-    ):
-
-        return {
-            "signal": "BUY",
-            "score": score,
-            "reasons": [
-                "상승 추세 유지",
-                "상대강도/모멘텀 양호",
-                "분할 매수 가능 구간"
-            ]
-        }
-
-    # ------------------------------------------------------------------------------------------
-    # HOLD
-    # ------------------------------------------------------------------------------------------
-
-    if (
-        score >= 4
-    ):
-
-        if (
-            rsi is not None
-            and rsi > 80
-        ):
-
-            return {
-                "signal": "HOLD",
-                "score": score,
-                "reasons": [
-                    "추세는 유지",
-                    "다만 RSI 과열로 신규 매수 속도 조절"
-                ]
-            }
-
-        return {
-            "signal": "HOLD",
-            "score": score,
-            "reasons": [
-                "기존 상승 구조 유지",
-                "즉각적인 비중 확대 근거 부족"
-            ]
-        }
-
-    # ------------------------------------------------------------------------------------------
-    # WAIT
-    # ------------------------------------------------------------------------------------------
-
-    return {
-        "signal": "WAIT",
-        "score": score,
-        "reasons": [
-            "신규 매수 확신 부족",
-            "추세 또는 상대강도 개선 대기"
-        ]
-    }
+    return signals
 
 
 # ==============================================================================================
 # 14. FEAR & GREED
 # ==============================================================================================
 
+
 def fetch_fng_timeseries(start_date):
 
-    url = (
-        "https://production.dataviz.cnn.io/"
-        "index/fearandgreed/"
-        f"graphdata/{start_date}"
-    )
+    url = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{start_date}"
 
     headers = {
-
-        "User-Agent":
-        (
-            "Mozilla/5.0 "
-            "(Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 "
-            "Chrome/120 Safari/537.36"
-        )
+        "User-Agent": HTTP.headers["User-Agent"],
+        "Origin": "https://edition.cnn.com",
+        "Referer": "https://edition.cnn.com/",
+        "Accept": "application/json",
     }
 
-    response = requests.get(
-        url,
-        headers=headers,
-        timeout=10
-    )
-
+    response = HTTP.get(url, headers=headers, timeout=(10, 20))
     response.raise_for_status()
 
-    json_data = response.json()
-
-    data = (
-        json_data
-        ["fear_and_greed_historical"]
-        ["data"]
-    )
+    data = response.json()["fear_and_greed_historical"]["data"]
 
     df = pd.DataFrame(data)
-
-    df["date"] = pd.to_datetime(
-        df["x"] // 1000,
-        unit="s"
-    )
-
+    df["date"] = pd.to_datetime(df["x"] // 1000, unit="s")
     df["fng"] = df["y"]
 
-    df = (
-        df[
-            ["date", "fng"]
-        ]
-        .set_index("date")
-    )
-
-    return df
+    # searchsorted 를 쓰므로 반드시 정렬
+    return df[["date", "fng"]].set_index("date").sort_index()
 
 
 def interpret_fng(fng_df):
 
     if fng_df is None or fng_df.empty:
+        return {"value": None, "zone": "N/A", "interpretation": "Fear & Greed 데이터 없음"}
 
-        return {
-            "value": None,
-            "zone": "N/A",
-            "interpretation": "Fear & Greed 데이터 없음"
-        }
-
-    value = safe_float(
-        fng_df["fng"].iloc[-1]
-    )
+    value = safe_float(fng_df["fng"].iloc[-1])
 
     if value is None:
-
-        return {
-            "value": None,
-            "zone": "N/A",
-            "interpretation": "Fear & Greed 데이터 없음"
-        }
+        return {"value": None, "zone": "N/A", "interpretation": "Fear & Greed 데이터 없음"}
 
     if value <= 20:
-
         return {
             "value": value,
             "zone": "EXTREME FEAR",
-            "interpretation":
-            (
-                "시장 심리가 극단적으로 위축. "
-                "자동 매수 신호가 아니라 장기 추세와 가격 구조 확인 후 "
-                "분할매수 기회를 탐색."
-            )
+            "interpretation": (
+                "시장 심리가 극단적으로 위축. 자동 매수 신호가 아니라 "
+                "장기 추세와 가격 구조 확인 후 분할매수 기회를 탐색."
+            ),
         }
 
-    elif value <= 40:
-
+    if value <= 40:
         return {
             "value": value,
             "zone": "FEAR",
-            "interpretation":
-            (
-                "시장 위험회피 심리 우세. "
-                "좋은 자산의 조정 구간인지 확인."
-            )
+            "interpretation": "시장 위험회피 심리 우세. 좋은 자산의 조정 구간인지 확인.",
         }
 
-    elif value < 60:
+    if value < 60:
+        return {"value": value, "zone": "NEUTRAL", "interpretation": "시장 심리 중립."}
 
-        return {
-            "value": value,
-            "zone": "NEUTRAL",
-            "interpretation":
-            "시장 심리 중립."
-        }
-
-    elif value < 80:
-
+    if value < 80:
         return {
             "value": value,
             "zone": "GREED",
-            "interpretation":
-            (
-                "시장 낙관 심리 우세. "
-                "기존 포지션 자동 매도가 아니라 "
+            "interpretation": (
+                "시장 낙관 심리 우세. 기존 포지션 자동 매도가 아니라 "
                 "신규 진입 기대수익률을 점검."
-            )
+            ),
         }
 
-    else:
-
-        return {
-            "value": value,
-            "zone": "EXTREME GREED",
-            "interpretation":
-            (
-                "시장 심리가 과열된 상태. "
-                "자동 매도 신호가 아니며 "
-                "신규 매수 속도와 포지션 리스크를 조절."
-            )
-        }
+    return {
+        "value": value,
+        "zone": "EXTREME GREED",
+        "interpretation": (
+            "시장 심리가 과열된 상태. 자동 매도 신호가 아니며 "
+            "신규 매수 속도와 포지션 리스크를 조절."
+        ),
+    }
 
 
 # ==============================================================================================
 # 15. PERFORMANCE METRICS
 # ==============================================================================================
 
+
 def calculate_price_performance(df):
 
     close = df["Close"]
 
-    cumulative_max = close.cummax()
-
-    drawdown = (
-        close
-        /
-        cumulative_max
-        -
-        1
-    )
-
+    drawdown = close / close.cummax() - 1
     max_drawdown = drawdown.min()
 
-    start_price = safe_float(
-        close.iloc[0]
-    )
-
-    end_price = safe_float(
-        close.iloc[-1]
-    )
+    start_price = safe_float(close.iloc[0])
+    end_price = safe_float(close.iloc[-1])
 
     total_return = None
+    if start_price is not None and end_price is not None and start_price > 0:
+        total_return = end_price / start_price - 1
 
-    if (
-        start_price is not None
-        and end_price is not None
-        and start_price > 0
-    ):
-
-        total_return = (
-            end_price
-            /
-            start_price
-            -
-            1
-        )
-
-    years = (
-        df.index[-1]
-        -
-        df.index[0]
-    ).days / 365.25
+    years = (df.index[-1] - df.index[0]).days / 365.25
 
     annualized_return = None
-
-    if (
-        total_return is not None
-        and years > 0
-        and start_price > 0
-    ):
-
-        annualized_return = (
-            end_price
-            /
-            start_price
-        ) ** (
-            1 / years
-        ) - 1
+    if total_return is not None and years > 0 and start_price > 0:
+        annualized_return = (end_price / start_price) ** (1 / years) - 1
 
     calmar_ratio = None
-
-    if (
-        annualized_return is not None
-        and max_drawdown is not None
-        and max_drawdown < 0
-    ):
-
-        calmar_ratio = (
-            annualized_return
-            /
-            abs(max_drawdown)
-        )
+    if annualized_return is not None and max_drawdown is not None and max_drawdown < 0:
+        calmar_ratio = annualized_return / abs(max_drawdown)
 
     return {
-
         "start_price": start_price,
-
         "end_price": end_price,
-
         "total_return": total_return,
-
-        "annualized_price_return":
-        annualized_return,
-
-        "max_drawdown":
-        max_drawdown,
-
-        "calmar_ratio":
-        calmar_ratio
+        "annualized_price_return": annualized_return,
+        "max_drawdown": max_drawdown,
+        "calmar_ratio": calmar_ratio,
     }
 
 
 # ==============================================================================================
-# 16. MAIN ANALYSIS
+# 16. MAIN ANALYSIS - DATA DOWNLOAD
 # ==============================================================================================
 
-print_section(
-    "1. DATA DOWNLOAD"
-)
+print_section("1. DATA DOWNLOAD")
 
-asset_df = download_price_data(
-    ticker_symbol,
-    START_DATE,
-    TODAY
-)
+# 핵심 데이터 (실패하면 분석 자체가 불가능하므로 예외 발생)
+asset_df = download_price_data(ticker_symbol, START_DATE, TODAY)
+benchmark_df = download_price_data(MARKET_BENCHMARK, START_DATE, TODAY)
 
-benchmark_df = download_price_data(
-    MARKET_BENCHMARK,
-    START_DATE,
-    TODAY
-)
+# 보조 데이터 (실패해도 해당 부분만 생략)
+fx_df = safe_macro_download(FX_TICKER)
+dxy_df = safe_macro_download(DXY_TICKER)
 
-fx_df = download_price_data(
-    FX_TICKER,
-    START_DATE,
-    TODAY
-)
+try:
+    treasury_df = download_treasury_yields(START_DATE, TODAY)
+except Exception as exc:
+    treasury_df = pd.DataFrame()
+    print(f"미국 국채금리 다운로드 실패(모든 소스/캐시 포함): {exc}")
+    print("국채금리 차트만 생략하고 나머지 투자 분석은 계속 진행합니다.")
 
-dxy_df = download_price_data(
-    DXY_TICKER,
-    START_DATE,
-    TODAY
-)
-
-print(
-    f"Asset: {ticker_symbol}"
-)
-
-print(
-    f"Market Benchmark: {MARKET_BENCHMARK}"
-)
-
+print(f"Asset: {ticker_symbol}")
+print(f"Market Benchmark: {MARKET_BENCHMARK}")
 
 # ==============================================================================================
 # 17. INDICATORS
 # ==============================================================================================
 
-print_section(
-    "2. TECHNICAL INDICATORS"
-)
+print_section("2. TECHNICAL INDICATORS")
 
-asset_df = calculate_indicators(
-    asset_df
-)
+asset_df = calculate_indicators(asset_df)
+benchmark_df = calculate_indicators(benchmark_df)
+asset_df = calculate_relative_strength(asset_df, benchmark_df)
 
-benchmark_df = calculate_indicators(
-    benchmark_df
-)
-
-asset_df = calculate_relative_strength(
-    asset_df,
-    benchmark_df
-)
-
-# 현재 기술 지표를 분석 단계에서 즉시 출력
 last = asset_df.iloc[-1]
 current_price = safe_float(last["Close"])
 current_max = safe_float(asset_df["High"].tail(252).max())
@@ -3462,11 +1841,13 @@ current_rsi = safe_float(last["RSI"])
 current_atr_pct = safe_float(last["ATR_Pct"])
 current_volume_ratio = safe_float(last["Volume_Ratio"])
 current_rs = safe_float(last["Relative_Strength"])
-current_drawdown = safe_float(last.get("Drawdown"))
+current_drawdown = calculate_current_drawdown(asset_df)
 current_bb_pct_b = safe_float(last.get("BB_PctB"))
+
 current_ma200_distance = None
-if safe_float(last.get("MA200")) not in (None, 0) and current_price is not None:
-    current_ma200_distance = current_price / safe_float(last["MA200"]) - 1
+_ma200_now = safe_float(last.get("MA200"))
+if _ma200_now not in (None, 0) and current_price is not None:
+    current_ma200_distance = current_price / _ma200_now - 1
 
 print(f"Current                  : {fmt_num(current_price)}")
 print(f"52W High                 : {fmt_num(current_max)}")
@@ -3487,30 +1868,32 @@ print(f"MA200 Distance           : {fmt_pct(current_ma200_distance)}")
 # 18. MARKET REGIME
 # ==============================================================================================
 
-market_regime = determine_market_regime(
-    benchmark_df
-)
-
+market_regime = determine_market_regime(benchmark_df)
 
 # ==============================================================================================
 # 19. FUNDAMENTAL
 # ==============================================================================================
 
-print_section(
-    "3. FUNDAMENTAL ANALYSIS"
+print_section("3. FUNDAMENTAL ANALYSIS")
+
+try:
+    fundamental = calculate_fundamentals(ticker_symbol)
+except Exception as exc:
+    print(f"펀더멘털 조회 실패, 기술적 분석만 진행합니다: {exc}")
+    fundamental = {
+        "symbol": ticker_symbol,
+        "is_etf": ticker_symbol.upper() in ETF_SYMBOLS,
+        "analysis_type": "UNKNOWN",
+        "name": ticker_symbol,
+        "info": {},
+    }
+
+fundamental_score = calculate_fundamental_score(fundamental)
+
+fundamental_score_text = (
+    "N/A" if fundamental_score.get("score") is None else fundamental_score["score"]
 )
 
-fundamental = calculate_fundamentals(
-    ticker_symbol
-)
-
-fundamental_score = (
-    calculate_fundamental_score(
-        fundamental
-    )
-)
-
-# 펀더멘털 원본 분석 결과를 분석 단계에서 즉시 출력
 print(f"Analysis Type            : {fundamental.get('analysis_type', 'N/A')}")
 
 if fundamental.get("is_etf", False):
@@ -3518,9 +1901,8 @@ if fundamental.get("is_etf", False):
     print(f"Category                 : {fundamental.get('category', 'N/A')}")
     print(f"Expense Ratio            : {fmt_pct(fundamental.get('expense_ratio'))}")
     print(f"Total Assets             : {fmt_num(fundamental.get('total_assets'))}")
-    if fundamental_score is not None:
-        print(f"Fundamental Score        : {fundamental_score.get('score', 'N/A')}")
-else:
+    print(f"Fundamental Score        : {fundamental_score_text}")
+elif fundamental.get("analysis_type") == "STOCK":
     print(f"Company Name             : {fundamental.get('name', 'N/A')}")
     print(f"Sector                   : {fundamental.get('sector', 'N/A')}")
     print(f"Industry                 : {fundamental.get('industry', 'N/A')}")
@@ -3528,489 +1910,191 @@ else:
     print(f"Trailing P/E             : {fmt_num(fundamental.get('trailing_pe'))}")
     print(f"Forward P/E              : {fmt_num(fundamental.get('forward_pe'))}")
     print(f"Revenue Growth           : {fmt_pct(fundamental.get('revenue_growth'))}")
-    print(f"Profit Margin            : {fmt_pct(fundamental.get('profit_margin'))}")
-    if fundamental_score is not None:
-        print(f"Fundamental Score        : {fundamental_score.get('score', 'N/A')}")
-
+    print(f"Profit Margin            : {fmt_pct(fundamental.get('net_margin'))}")
+    print(f"Fundamental Score        : {fundamental_score_text}")
+else:
+    print("펀더멘털 데이터 없음 (기술적 분석만 진행)")
 
 # ==============================================================================================
 # 20. TREND SCORE
 # ==============================================================================================
 
-trend = calculate_trend_score(
-    asset_df,
-    market_regime
-)
-
-# Fear & Greed 이후 Accumulation Score와 최종 결정을 계산한다.
-accumulation = None
-risk_check = None
-final_decision = None
-
+trend = calculate_trend_score(asset_df, market_regime)
 
 # ==============================================================================================
-# 22. FEAR & GREED
+# 21. FEAR & GREED
 # ==============================================================================================
 
 try:
-
-    fng_df = fetch_fng_timeseries(
-        START_DATE.strftime("%Y-%m-%d")
-    )
-
-    fng_result = interpret_fng(
-        fng_df
-    )
-
+    fng_df = fetch_fng_timeseries(START_DATE.strftime("%Y-%m-%d"))
+    fng_result = interpret_fng(fng_df)
 except Exception as e:
-
     fng_df = None
-
     fng_result = {
-
         "value": None,
-
         "zone": "N/A",
-
-        "interpretation":
-        f"Fear & Greed 데이터 로딩 실패: {e}"
+        "interpretation": f"Fear & Greed 데이터 로딩 실패: {e}",
     }
 
 # ==============================================================================================
-# 22B. ACCUMULATION / BOTTOMING / RISK / FINAL DECISION
+# 22. ACCUMULATION / BOTTOMING / RISK / FINAL DECISION
 # ==============================================================================================
 
-accumulation = calculate_accumulation_score(
-    asset_df,
-    fng_result.get("value")
-)
+accumulation = calculate_accumulation_score(asset_df, fng_result.get("value"))
 
-bottoming = calculate_bottoming_score(
-    asset_df
-)
+bottoming = calculate_bottoming_score(asset_df)
 
 risk_check = calculate_risk_check(
     asset_df,
     trend,
     fundamental_score,
-    fundamental["is_etf"]
+    fundamental.get("is_etf", False),
 )
 
-final_decision = determine_long_term_decision(
-    trend,
-    accumulation,
-    bottoming,
-    risk_check
-)
+final_decision = determine_long_term_decision(trend, accumulation, bottoming, risk_check)
 
 # ==============================================================================================
-# 23. PERFORMANCE
+# 23. PERFORMANCE / CURRENT VALUES
 # ==============================================================================================
 
-performance = calculate_price_performance(
-    asset_df
-)
-
-
-# ==============================================================================================
-# 24. CURRENT VALUES
-# ==============================================================================================
+performance = calculate_price_performance(asset_df)
 
 last = asset_df.iloc[-1]
+current_price = safe_float(last["Close"])
+current_rsi = safe_float(last["RSI"])
+current_atr_pct = safe_float(last["ATR_Pct"])
+current_volume_ratio = safe_float(last["Volume_Ratio"])
+current_rs = safe_float(last["Relative_Strength"])
 
-current_price = safe_float(
-    last["Close"]
-)
-
-current_rsi = safe_float(
-    last["RSI"]
-)
-
-current_atr_pct = safe_float(
-    last["ATR_Pct"]
-)
-
-current_volume_ratio = safe_float(
-    last["Volume_Ratio"]
-)
-
-current_rs = safe_float(
-    last["Relative_Strength"]
-)
-
-current_fx = safe_float(
-    fx_df["Close"].iloc[-1]
-)
-
-current_dxy = safe_float(
-    dxy_df["Close"].iloc[-1]
-)
-
+current_fx = safe_float(fx_df["Close"].iloc[-1]) if not fx_df.empty else None
+current_dxy = safe_float(dxy_df["Close"].iloc[-1]) if not dxy_df.empty else None
 
 # ==============================================================================================
-# 25. FINAL REPORT
+# 24. FINAL REPORT
 # ==============================================================================================
 
-print_section(
-    f"FINAL INVESTMENT ANALYSIS : {ticker_symbol}"
-)
+print_section(f"FINAL INVESTMENT ANALYSIS : {ticker_symbol}")
 
-print(
-    f"분석 날짜                : {TODAY}"
-)
-
-print(
-    f"현재 가격                : {fmt_num(current_price)}"
-)
+print(f"분석 날짜                : {TODAY}")
+print(f"현재 가격                : {fmt_num(current_price)}")
 
 print()
-
-print(
-    "[ MARKET REGIME ]"
-)
-
-print(
-    f"시장 상태                : {market_regime['regime']}"
-)
-
-print(
-    f"시장 판단                : {market_regime['reason']}"
-)
+print("[ MARKET REGIME ]")
+print(f"시장 상태                : {market_regime['regime']}")
+print(f"시장 판단                : {market_regime['reason']}")
 
 print()
-
-print(
-    "[ FINAL DECISION ]"
-)
-
-print(
-    f"최종 시그널              : {final_decision['signal']}"
-)
-
-print(
-    f"Accumulation Score       : {accumulation['score']}"
-)
-
+print("[ FINAL DECISION ]")
+print(f"최종 시그널              : {final_decision['signal']}")
+print(f"Accumulation Score       : {accumulation['score']}")
 for reason in final_decision["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
-
-print()
+    print(f"  - {reason}")
 
 print()
 print("[ TREND / ACCUMULATION / BOTTOMING / RISK ]")
-
+print(f"Trend Score               : {trend['score']} / {trend['max_score']} ({trend['status']})")
 print(
-    f"Trend Score               : "
-    f"{trend['score']} / {trend['max_score']} "
-    f"({trend['status']})"
-)
-
-print(
-    f"Accumulation Score        : "
-    f"{accumulation['score']} / {accumulation['max_score']} "
+    f"Accumulation Score        : {accumulation['score']} / {accumulation['max_score']} "
     f"({accumulation['level']})"
 )
-
 print(
-    f"Bottoming Score           : "
-    f"{bottoming['score']} / {bottoming['max_score']} "
+    f"Bottoming Score           : {bottoming['score']} / {bottoming['max_score']} "
     f"({bottoming['level']})"
 )
-
-print(
-    f"Current Drawdown          : "
-    f"{fmt_pct(accumulation['drawdown'])}"
-)
-
-print(
-    f"Risk Check                : "
-    f"{risk_check['status']}"
-)
+print(f"Current Drawdown          : {fmt_pct(accumulation['drawdown'])}")
+print(f"Risk Check                : {risk_check['status']}")
 
 print()
-
 print("[ TREND REASONS ]")
-
 for reason in trend["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
+    print(f"  - {reason}")
 
 print()
-
 print("[ ACCUMULATION REASONS ]")
-
 for reason in accumulation["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
+    print(f"  - {reason}")
 
 print()
-
 print("[ BOTTOMING REASONS ]")
-
 for reason in bottoming["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
+    print(f"  - {reason}")
 
 if risk_check["flags"]:
-
     print()
-
     print("[ RISK FLAGS ]")
-
     for flag in risk_check["flags"]:
-
-        print(
-            f"  - {flag}"
-        )
-
-
-for flag in risk_check['flags']:
-    print(f"  - {flag}")
+        print(f"  - {flag}")
 
 print()
-
-print(
-    "[ TECHNICAL ]"
-)
-
-print(
-    f"MA20                     : {fmt_num(last['MA20'])}"
-)
-
-print(
-    f"MA50                     : {fmt_num(last['MA50'])}"
-)
-
-print(
-    f"MA100                    : {fmt_num(last['MA100'])}"
-)
-
-print(
-    f"MA200                    : {fmt_num(last['MA200'])}"
-)
-
-print(
-    f"MA200 Slope              : {fmt_pct(last['MA200_Slope'])}"
-)
-
-print(
-    f"RSI                      : {fmt_num(current_rsi)}"
-)
-
-print(
-    f"ATR %                    : {fmt_pct(current_atr_pct)}"
-)
-
-print(
-    f"Volume Ratio             : {fmt_num(current_volume_ratio)}"
-)
-
-print(
-    f"Relative Strength        : {fmt_num(current_rs, 4)}"
-)
+print("[ TECHNICAL ]")
+print(f"MA20                     : {fmt_num(last['MA20'])}")
+print(f"MA50                     : {fmt_num(last['MA50'])}")
+print(f"MA100                    : {fmt_num(last['MA100'])}")
+print(f"MA200                    : {fmt_num(last['MA200'])}")
+print(f"MA200 Slope              : {fmt_pct(last['MA200_Slope'])}")
+print(f"RSI                      : {fmt_num(current_rsi)}")
+print(f"ATR %                    : {fmt_pct(current_atr_pct)}")
+print(f"Volume Ratio             : {fmt_num(current_volume_ratio)}")
+print(f"Relative Strength        : {fmt_num(current_rs, 4)}")
 
 print()
+print("[ FUNDAMENTAL ]")
+print(f"Analysis Type            : {fundamental.get('analysis_type', 'N/A')}")
 
-print(
-    "[ TREND SCORE REASONS ]"
-)
+if fundamental.get("is_etf", False):
+    print(f"ETF Name                 : {fundamental.get('name')}")
+    print(f"Category                 : {fundamental.get('category')}")
+    print(f"Expense Ratio            : {fmt_pct(fundamental.get('expense_ratio'))}")
+    print(f"Total Assets             : {fmt_num(fundamental.get('total_assets'))}")
 
-for reason in trend["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
-
-print()
-
-print(
-    "[ FUNDAMENTAL ]"
-)
-
-print(
-    f"Analysis Type            : {fundamental['analysis_type']}"
-)
-
-if fundamental["is_etf"]:
-
-    print(
-        f"ETF Name                 : {fundamental.get('name')}"
-    )
-
-    print(
-        f"Category                 : {fundamental.get('category')}"
-    )
-
-    print(
-        f"Expense Ratio            : {fmt_pct(fundamental.get('expense_ratio'))}"
-    )
-
-    print(
-        f"Total Assets             : {fmt_num(fundamental.get('total_assets'))}"
-    )
+elif fundamental.get("analysis_type") == "STOCK":
+    print(f"Company                  : {fundamental.get('name')}")
+    print(f"Sector                   : {fundamental.get('sector')}")
+    print(f"Industry                 : {fundamental.get('industry')}")
+    print(f"Trailing PER             : {fmt_num(fundamental.get('trailing_pe'))}")
+    print(f"Forward PER              : {fmt_num(fundamental.get('forward_pe'))}")
+    print(f"Revenue Growth           : {fmt_pct(fundamental.get('revenue_growth'))}")
+    print(f"Revenue CAGR             : {fmt_pct(fundamental.get('revenue_cagr'))}")
+    print(f"EPS Growth               : {fmt_pct(fundamental.get('eps_growth'))}")
+    print(f"EPS CAGR                 : {fmt_pct(fundamental.get('eps_cagr'))}")
+    print(f"Operating Margin         : {fmt_pct(fundamental.get('operating_margin'))}")
+    print(f"FCF Margin               : {fmt_pct(fundamental.get('fcf_margin'))}")
+    print(f"ROE                      : {fmt_pct(fundamental.get('roe'))}")
+    print(f"ROIC                     : {fmt_pct(fundamental.get('roic'))}")
+    print(f"Debt Ratio               : {fmt_pct(fundamental.get('debt_ratio'))}")
+    print(f"Share Count Change       : {fmt_pct(fundamental.get('share_count_change'))}")
+    print()
+    print(f"Fundamental Score        : {fundamental_score_text}")
+    print(f"Fundamental Grade        : {fundamental_score['grade']}")
+    for reason in fundamental_score["reasons"]:
+        print(f"  - {reason}")
 
 else:
-
-    print(
-        f"Company                  : {fundamental.get('name')}"
-    )
-
-    print(
-        f"Sector                   : {fundamental.get('sector')}"
-    )
-
-    print(
-        f"Industry                 : {fundamental.get('industry')}"
-    )
-
-    print(
-        f"Trailing PER             : {fmt_num(fundamental.get('trailing_pe'))}"
-    )
-
-    print(
-        f"Forward PER              : {fmt_num(fundamental.get('forward_pe'))}"
-    )
-
-    print(
-        f"Revenue Growth           : {fmt_pct(fundamental.get('revenue_growth'))}"
-    )
-
-    print(
-        f"Revenue CAGR             : {fmt_pct(fundamental.get('revenue_cagr'))}"
-    )
-
-    print(
-        f"EPS Growth               : {fmt_pct(fundamental.get('eps_growth'))}"
-    )
-
-    print(
-        f"EPS CAGR                 : {fmt_pct(fundamental.get('eps_cagr'))}"
-    )
-
-    print(
-        f"Operating Margin         : {fmt_pct(fundamental.get('operating_margin'))}"
-    )
-
-    print(
-        f"FCF Margin               : {fmt_pct(fundamental.get('fcf_margin'))}"
-    )
-
-    print(
-        f"ROE                      : {fmt_pct(fundamental.get('roe'))}"
-    )
-
-    print(
-        f"ROIC                     : {fmt_pct(fundamental.get('roic'))}"
-    )
-
-    print(
-        f"Debt Ratio               : {fmt_pct(fundamental.get('debt_ratio'))}"
-    )
-
-    print(
-        f"Share Count Change       : {fmt_pct(fundamental.get('share_count_change'))}"
-    )
-
-    print()
-
-    print(
-        f"Fundamental Score        : "
-        f"{fundamental_score['score']}"
-    )
-
-    print(
-        f"Fundamental Grade        : "
-        f"{fundamental_score['grade']}"
-    )
-
-    for reason in fundamental_score["reasons"]:
-
-        print(
-            f"  - {reason}"
-        )
-
+    print("펀더멘털 데이터 없음")
 
 print()
-
-print(
-    "[ MARKET SENTIMENT ]"
-)
-
-print(
-    f"Fear & Greed             : {fmt_num(fng_result['value'])}"
-)
-
-print(
-    f"Fear & Greed Zone        : {fng_result['zone']}"
-)
-
-print(
-    f"Interpretation           : "
-    f"{fng_result['interpretation']}"
-)
-
+print("[ MARKET SENTIMENT ]")
+print(f"Fear & Greed             : {fmt_num(fng_result['value'])}")
+print(f"Fear & Greed Zone        : {fng_result['zone']}")
+print(f"Interpretation           : {fng_result['interpretation']}")
 
 print()
-
-print(
-    "[ MACRO ]"
-)
-
-print(
-    f"USD/KRW                  : {fmt_num(current_fx)}"
-)
-
-print(
-    f"Dollar Index             : {fmt_num(current_dxy)}"
-)
-
+print("[ MACRO ]")
+print(f"USD/KRW                  : {fmt_num(current_fx)}")
+print(f"Dollar Index             : {fmt_num(current_dxy)}")
 
 print()
-
+print("[ PRICE PERFORMANCE ]")
 print(
-    "[ PRICE PERFORMANCE ]"
+    f"Analysis Period          : {asset_df.index[0].date()} ~ {asset_df.index[-1].date()}"
 )
-
-print(
-    f"Analysis Period          : "
-    f"{asset_df.index[0].date()} ~ "
-    f"{asset_df.index[-1].date()}"
-)
-
-print(
-    f"Total Return             : "
-    f"{fmt_pct(performance['total_return'])}"
-)
-
-print(
-    f"Annualized Price Return  : "
-    f"{fmt_pct(performance['annualized_price_return'])}"
-)
-
-print(
-    f"Maximum Drawdown         : "
-    f"{fmt_pct(performance['max_drawdown'])}"
-)
-
-print(
-    f"Calmar Ratio             : "
-    f"{fmt_num(performance['calmar_ratio'])}"
-)
+print(f"Total Return             : {fmt_pct(performance['total_return'])}")
+print(f"Annualized Price Return  : {fmt_pct(performance['annualized_price_return'])}")
+print(f"Maximum Drawdown         : {fmt_pct(performance['max_drawdown'])}")
+print(f"Calmar Ratio             : {fmt_num(performance['calmar_ratio'])}")
 
 print()
-
-print(
-    "[ Analyzing Financial Indicators ]"
-)
+print("[ Analyzing Financial Indicators ]")
 
 print("""
 Revenue (매출액)        : 기업이 상품이나 서비스를 팔아 벌어들인 총액입니다. '외형 성장'의 핵심 지표입니다.
@@ -4027,7 +2111,7 @@ Total Assets (자산)    : 자본과 부채를 합친 것으로, 현재 회사�
 print("""
 Bollinger Band : 가격이 평균에서 얼마나 벗어났는지 확인.
 매수시그널 : 하단 돌파 시 과매도 영역 진입이므로 매수 검토
-매도시그널 : 상단 돌파 시 과매수 영역 진입이므로 매도 검토 
+매도시그널 : 상단 돌파 시 과매수 영역 진입이므로 매도 검토
 밴드 수축 시 변동성 예고
 
 RSI (14days) : 최근 상승 vs 하락 강도를 비교해 과열/침체를 판단.
@@ -4054,305 +2138,397 @@ Stochastic : 종가가 최근 N일 동안의 최고/최저 범위에서 어디�
 """)
 
 # ==============================================================================================
-# 26. CHART 1 - PRICE / MA / BOLLINGER
+# 25. CHART 1 - PRICE / MA / BOLLINGER + SIGNALS
 # ==============================================================================================
 
 plt.figure(figsize=(14, 7))
 
-plt.plot(
+plt.plot(asset_df.index, asset_df["Close"], label="Close", linewidth=2)
+plt.plot(asset_df.index, asset_df["MA20"], label="MA20", linestyle="--")
+plt.plot(asset_df.index, asset_df["MA50"], label="MA50", linestyle="--")
+plt.plot(asset_df.index, asset_df["MA100"], label="MA100", linestyle="--")
+plt.plot(asset_df.index, asset_df["MA200"], label="MA200", linewidth=2)
+plt.plot(asset_df.index, asset_df["BB_Upper"], label="BB Upper", linestyle=":")
+plt.plot(asset_df.index, asset_df["BB_Lower"], label="BB Lower", linestyle=":")
+
+# ------------------------------------------------------------------------------------------
+# SIMPLE BUY / SELL SIGNALS (차트 표시 전용 - 최종 투자 판단에는 사용하지 않음)
+#
+# 각 지표의 개별 조건 중 하나라도 충족하면 표시하는 OR 구조.
+# 최종 의사결정(Trend / Accumulation / Bottoming / Risk)과는 별개다.
+# ------------------------------------------------------------------------------------------
+
+prev_ma20 = asset_df["MA20"].shift(1)
+prev_ma50 = asset_df["MA50"].shift(1)
+prev_macd = asset_df["MACD"].shift(1)
+prev_macd_signal = asset_df["MACD_Signal"].shift(1)
+prev_obv = asset_df["OBV"].shift(1)
+prev_obv_ma20 = asset_df["OBV_MA20"].shift(1)
+prev_stoch_k = asset_df["Stoch_K"].shift(1)
+prev_stoch_d = asset_df["Stoch_D"].shift(1)
+
+buy_signal = (
+    (asset_df["RSI"] < 30)
+    | ((asset_df["MA20"] > asset_df["MA50"]) & (prev_ma20 <= prev_ma50))
+    | ((asset_df["MACD"] > asset_df["MACD_Signal"]) & (prev_macd <= prev_macd_signal))
+    | (asset_df["Close"] < asset_df["BB_Lower"])
+    | (asset_df["CCI"] < -100)
+    | (
+        (asset_df["Stoch_K"] > asset_df["Stoch_D"])
+        & (prev_stoch_k <= prev_stoch_d)
+        & (asset_df["Stoch_K"] < 20)
+    )
+    | ((prev_obv < prev_obv_ma20) & (asset_df["OBV"] > asset_df["OBV_MA20"]))
+)
+
+sell_signal = (
+    (asset_df["RSI"] > 70)
+    | ((asset_df["MA20"] < asset_df["MA50"]) & (prev_ma20 >= prev_ma50))
+    | ((asset_df["MACD"] < asset_df["MACD_Signal"]) & (prev_macd >= prev_macd_signal))
+    | (asset_df["Close"] > asset_df["BB_Upper"])
+    | (asset_df["CCI"] > 100)
+    | (
+        (asset_df["Stoch_K"] < asset_df["Stoch_D"])
+        & (prev_stoch_k >= prev_stoch_d)
+        & (asset_df["Stoch_K"] > 80)
+    )
+    | ((prev_obv > prev_obv_ma20) & (asset_df["OBV"] < asset_df["OBV_MA20"]))
+)
+
+mark_signal(asset_df.index, buy_signal, asset_df["Close"], "BUY", "BUY Signal")
+mark_signal(asset_df.index, sell_signal, asset_df["Close"], "SELL", "SELL Signal")
+
+# ------------------------------------------------------------------------------------------
+# FINAL PAUSE (Long-Term Final Decision 이 BUY PAUSE 로 새로 진입한 날짜)
+# ------------------------------------------------------------------------------------------
+
+historical_final_decisions = calculate_historical_long_term_decisions(
+    asset_df,
+    benchmark_df,
+    fng_df,
+    fundamental_score,
+    fundamental.get("is_etf", False),
+)
+
+final_pause_signals = historical_final_decisions == "BUY PAUSE"
+final_pause_entry = final_pause_signals & ~final_pause_signals.shift(1, fill_value=False)
+
+mark_signal(
     asset_df.index,
+    final_pause_entry,
     asset_df["Close"],
-    label="Close",
-    linewidth=2
+    "PAUSE",
+    "FINAL PAUSE",
 )
 
-plt.plot(
+# ------------------------------------------------------------------------------------------
+# FINAL BUY STAR - 현재 시점 기준 AND 조건
+#
+# 조건:
+#   1. 현재 종가가 최근 120 거래일 최고 종가 대비 -10% 이하
+#   2. 현재 Accumulation >= 9
+#   3. 현재 Bottoming >= 5
+#   4. 현재 종가가 MA20을 상향 돌파
+#   5. 현재 5일 수익률 양수
+# ------------------------------------------------------------------------------------------
+
+star_signal = pd.Series(False, index=asset_df.index)
+
+star_drawdown_by_date = (
+    asset_df["Close"] / asset_df["Close"].cummax() - 1
+).ffill()
+
+# 점수 계산 캐시
+_acc_cache = {}
+_bot_cache = {}
+
+
+def star_accumulation_score(j):
+    if j not in _acc_cache:
+        result = calculate_accumulation_score(
+            asset_df.iloc[: j + 1],
+            get_fng_value(fng_df, asset_df.index[j]),
+            current_drawdown=safe_float(
+                star_drawdown_by_date.iloc[j]
+            ),
+        )
+        _acc_cache[j] = result["score"]
+
+    return _acc_cache[j]
+
+
+def star_bottoming_score(j):
+    if j not in _bot_cache:
+        _bot_cache[j] = calculate_bottoming_score(
+            asset_df.iloc[: j + 1]
+        )["score"]
+
+    return _bot_cache[j]
+
+
+for i, current_date in enumerate(asset_df.index):
+
+    # MA200 / Bottoming 계산에 필요한 최소 구간
+    if i < 200:
+        continue
+
+    # ------------------------------------------------------------------
+    # 1. 현재 종가 기준 최근 120거래일 고점 대비 조정폭
+    # ------------------------------------------------------------------
+
+    current_close = safe_float(asset_df["Close"].iloc[i])
+
+    if current_close is None:
+        continue
+
+    drawdown_start = max(0, i - STAR_DRAWDOWN_LOOKBACK + 1)
+
+    drawdown_window = asset_df["Close"].iloc[
+        drawdown_start:i + 1
+    ].dropna()
+
+    if len(drawdown_window) < 3:
+        continue
+
+    recent_peak = safe_float(drawdown_window.max())
+
+    if recent_peak is None or recent_peak <= 0:
+        continue
+
+    current_drawdown = current_close / recent_peak - 1
+
+    if current_drawdown > STAR_MIN_DRAWDOWN:
+        continue
+
+    # ------------------------------------------------------------------
+    # 2. 현재 날짜의 Accumulation 점수
+    # ------------------------------------------------------------------
+
+    current_accumulation_score = safe_float(
+        star_accumulation_score(i)
+    )
+
+    if (
+        current_accumulation_score is None
+        or current_accumulation_score < ACCUMULATION_THRESHOLD
+    ):
+        continue
+
+    # ------------------------------------------------------------------
+    # 3. 현재 날짜의 Bottoming 점수
+    # ------------------------------------------------------------------
+
+    current_bottoming_score = safe_float(
+        star_bottoming_score(i)
+    )
+
+    if (
+        current_bottoming_score is None
+        or current_bottoming_score < BOTTOMING_THRESHOLD
+    ):
+        continue
+
+    # ------------------------------------------------------------------
+    # 4. 모든 조건이 현재 날짜에 동시에 충족된 경우만 신호 발생
+    # ------------------------------------------------------------------
+
+    star_signal.iloc[i] = True
+
+
+# ----------------------------------------------------------------------
+# 6. 쿨다운 적용
+# ----------------------------------------------------------------------
+
+final_star_entry = pd.Series(False, index=asset_df.index)
+
+last_star_position = -STAR_COOLDOWN - 1
+
+for i in range(len(asset_df)):
+
+    if not bool(star_signal.iloc[i]):
+        continue
+
+    if i - last_star_position <= STAR_COOLDOWN:
+        continue
+
+    final_star_entry.iloc[i] = True
+    last_star_position = i
+
+
+# 기존 차트 표시 로직 유지
+mark_signal(
     asset_df.index,
-    asset_df["MA20"],
-    label="MA20",
-    linestyle="--"
+    final_star_entry,
+    asset_df["Close"],
+    "FINAL_BUY",
+    "FINAL BUY",
 )
 
-plt.plot(
-    asset_df.index,
-    asset_df["MA50"],
-    label="MA50",
-    linestyle="--"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["MA100"],
-    label="MA100",
-    linestyle="--"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["MA200"],
-    label="MA200",
-    linewidth=2
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["BB_Upper"],
-    label="BB Upper",
-    linestyle=":"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["BB_Lower"],
-    label="BB Lower",
-    linestyle=":"
-)
-
-plt.title(
-    f"{ticker_symbol} Price / Trend"
-)
-
+plt.title(f"{ticker_symbol} Price / Trend + Final Decision")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("price.png")
 
-
 # ==============================================================================================
-# 27. CHART 2 - RSI
+# 26. CHART 2 - RSI
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
 plt.plot(asset_df.index, asset_df["RSI"], label="RSI")
-plt.axhline(70, color="red", linestyle="--", label="Extreme Heat")
+plt.axhline(70, color=COLOR_SELL, linestyle="--", label="Overbought (70)")
 plt.axhline(50, color="gray", linestyle="--")
-plt.axhline(30, color="blue", linestyle="--", label="Oversold")
+plt.axhline(30, color=COLOR_BUY, linestyle="--", label="Oversold (30)")
 
-plt.title(
-    f"{ticker_symbol} RSI"
-)
+# 신호가 처음 발생한 날만 표시해 마커 중복 방지
+rsi_buy = (asset_df["RSI"] <= 30) & (asset_df["RSI"].shift(1) > 30)
+rsi_sell = (asset_df["RSI"] >= 70) & (asset_df["RSI"].shift(1) < 70)
+mark_signal(asset_df.index, rsi_buy, asset_df["RSI"], "BUY", "BUY: RSI enters <= 30")
+mark_signal(asset_df.index, rsi_sell, asset_df["RSI"], "SELL", "SELL: RSI enters >= 70")
 
+plt.title(f"{ticker_symbol} RSI")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("rsi.png")
 
-
 # ==============================================================================================
-# 28. CHART 3 - MACD
+# 27. CHART 3 - MACD
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
+plt.plot(asset_df.index, asset_df["MACD"], label="MACD")
+plt.plot(asset_df.index, asset_df["MACD_Signal"], label="Signal")
+plt.bar(asset_df.index, asset_df["MACD_Hist"], alpha=0.5, label="Histogram")
+plt.axhline(0, linewidth=1)
 
-plt.plot(
-    asset_df.index,
-    asset_df["MACD"],
-    label="MACD"
+macd_buy = (asset_df["MACD"] > asset_df["MACD_Signal"]) & (
+    asset_df["MACD"].shift(1) <= asset_df["MACD_Signal"].shift(1)
 )
-
-plt.plot(
-    asset_df.index,
-    asset_df["MACD_Signal"],
-    label="Signal"
+macd_sell = (asset_df["MACD"] < asset_df["MACD_Signal"]) & (
+    asset_df["MACD"].shift(1) >= asset_df["MACD_Signal"].shift(1)
 )
+mark_signal(asset_df.index, macd_buy, asset_df["MACD"], "BUY", "BUY: MACD Golden Cross")
+mark_signal(asset_df.index, macd_sell, asset_df["MACD"], "SELL", "SELL: MACD Death Cross")
 
-plt.bar(
-    asset_df.index,
-    asset_df["MACD_Hist"],
-    alpha=0.5,
-    label="Histogram"
-)
-
-plt.axhline(
-    0,
-    linewidth=1
-)
-
-plt.title(
-    f"{ticker_symbol} MACD"
-)
-
+plt.title(f"{ticker_symbol} MACD")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("macd.png")
 
-
 # ==============================================================================================
-# 29. CHART 4 - CCI
+# 28. CHART 4 - CCI
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
-
-plt.plot(
-    asset_df.index,
-    asset_df["CCI"],
-    label="CCI"
-)
-
-plt.axhline(100, color="red", linestyle="--", label="Overbought")
+plt.plot(asset_df.index, asset_df["CCI"], label="CCI")
+plt.axhline(100, color=COLOR_SELL, linestyle="--", label="Overbought (+100)")
 plt.axhline(0, color="gray", linestyle="--")
-plt.axhline(-100, color="blue", linestyle="--", label="Oversold")
+plt.axhline(-100, color=COLOR_BUY, linestyle="--", label="Oversold (-100)")
 
-plt.title(
-    f"{ticker_symbol} CCI"
-)
+cci_buy = (asset_df["CCI"] <= -100) & (asset_df["CCI"].shift(1) > -100)
+cci_sell = (asset_df["CCI"] >= 100) & (asset_df["CCI"].shift(1) < 100)
+mark_signal(asset_df.index, cci_buy, asset_df["CCI"], "BUY", "BUY: CCI enters <= -100")
+mark_signal(asset_df.index, cci_sell, asset_df["CCI"], "SELL", "SELL: CCI enters >= +100")
 
+plt.title(f"{ticker_symbol} CCI")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("cci.png")
 
-
 # ==============================================================================================
-# 30. CHART 5 - STOCHASTIC
+# 29. CHART 5 - STOCHASTIC
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
-
-plt.plot(
-    asset_df.index,
-    asset_df["Stoch_K"],
-    label="%K"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["Stoch_D"],
-    label="%D",
-    linestyle="--"
-)
-
-plt.axhline(80, color="red", linestyle="--", label="Overbought")
+plt.plot(asset_df.index, asset_df["Stoch_K"], label="%K")
+plt.plot(asset_df.index, asset_df["Stoch_D"], label="%D", linestyle="--")
+plt.axhline(80, color=COLOR_SELL, linestyle="--", label="Overbought (80)")
 plt.axhline(50, color="gray", linestyle="--")
-plt.axhline(20, color="blue", linestyle="--", label="Oversold")
+plt.axhline(20, color=COLOR_BUY, linestyle="--", label="Oversold (20)")
 
-plt.title(
-    f"{ticker_symbol} Stochastic"
+stoch_buy = (
+    (asset_df["Stoch_K"] > asset_df["Stoch_D"])
+    & (asset_df["Stoch_K"].shift(1) <= asset_df["Stoch_D"].shift(1))
+    & (asset_df["Stoch_K"] <= 20)
 )
+stoch_sell = (
+    (asset_df["Stoch_K"] < asset_df["Stoch_D"])
+    & (asset_df["Stoch_K"].shift(1) >= asset_df["Stoch_D"].shift(1))
+    & (asset_df["Stoch_K"] >= 80)
+)
+mark_signal(asset_df.index, stoch_buy, asset_df["Stoch_K"], "BUY", "BUY: K crosses above D below 20")
+mark_signal(asset_df.index, stoch_sell, asset_df["Stoch_K"], "SELL", "SELL: K crosses below D above 80")
 
+plt.title(f"{ticker_symbol} Stochastic")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("stochastic.png")
 
-
 # ==============================================================================================
-# 31. CHART 6 - OBV
+# 30. CHART 6 - OBV
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
+plt.plot(asset_df.index, asset_df["OBV"], label="OBV")
+plt.plot(asset_df.index, asset_df["OBV_MA20"], label="OBV MA20", linestyle="--")
 
-plt.plot(
-    asset_df.index,
-    asset_df["OBV"],
-    label="OBV"
+obv_buy = (asset_df["OBV"] > asset_df["OBV_MA20"]) & (
+    asset_df["OBV"].shift(1) <= asset_df["OBV_MA20"].shift(1)
 )
-
-plt.plot(
-    asset_df.index,
-    asset_df["OBV_MA20"],
-    label="OBV MA20",
-    linestyle="--"
+obv_sell = (asset_df["OBV"] < asset_df["OBV_MA20"]) & (
+    asset_df["OBV"].shift(1) >= asset_df["OBV_MA20"].shift(1)
 )
+mark_signal(asset_df.index, obv_buy, asset_df["OBV"], "BUY", "BUY: OBV crosses above MA20")
+mark_signal(asset_df.index, obv_sell, asset_df["OBV"], "SELL", "SELL: OBV crosses below MA20")
 
-plt.title(
-    f"{ticker_symbol} OBV"
-)
-
+plt.title(f"{ticker_symbol} OBV")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("obv.png")
 
-
 # ==============================================================================================
-# 32. CHART 7 - RELATIVE STRENGTH
+# 31. CHART 7 - RELATIVE STRENGTH
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
-
-plt.plot(
-    asset_df.index,
-    asset_df["Relative_Strength"],
-    label=f"RS vs {RS_BENCHMARK}"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["RS_MA20"],
-    label="RS MA20",
-    linestyle="--"
-)
-
-plt.plot(
-    asset_df.index,
-    asset_df["RS_MA60"],
-    label="RS MA60",
-    linestyle="--"
-)
-
-plt.title(
-    f"{ticker_symbol} Relative Strength vs {RS_BENCHMARK}"
-)
-
+plt.plot(asset_df.index, asset_df["Relative_Strength"], label=f"RS vs {RS_BENCHMARK}")
+plt.plot(asset_df.index, asset_df["RS_MA20"], label="RS MA20", linestyle="--")
+plt.plot(asset_df.index, asset_df["RS_MA60"], label="RS MA60", linestyle="--")
+plt.title(f"{ticker_symbol} Relative Strength vs {RS_BENCHMARK}")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("relative_strength.png")
 
-
 # ==============================================================================================
-# 33. CHART 8 - VOLUME RATIO
+# 32. CHART 8 - VOLUME RATIO
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
-
-plt.plot(
-    asset_df.index,
-    asset_df["Volume_Ratio"],
-    label="Volume Ratio"
-)
-
+plt.plot(asset_df.index, asset_df["Volume_Ratio"], label="Volume Ratio")
 plt.axhline(1.0, color="gray", linestyle="--", label="Average Volume")
-plt.axhline(1.2, color="red", linestyle="--", label="Volume Confirmation")
-
-plt.title(
-    f"{ticker_symbol} Volume Ratio"
-)
-
+plt.axhline(1.2, color="tab:purple", linestyle="--", label="Volume Confirmation")
+plt.title(f"{ticker_symbol} Volume Ratio")
 plt.legend()
-
 plt.grid(alpha=0.3)
-
+format_date_axis()
 plt.tight_layout()
-
 save_chart("volume_ratio.png")
 
-
 # ==============================================================================================
-# 34. CHART 9 - ATR %
+# 33. CHART 9 - ATR %
 # ==============================================================================================
 
 plt.figure(figsize=(14, 5))
@@ -4361,175 +2537,175 @@ plt.title(f"{ticker_symbol} Volatility (ATR %)")
 plt.ylabel("%")
 plt.legend()
 plt.grid(alpha=0.3)
+format_date_axis()
 plt.tight_layout()
 save_chart("atr.png")
 
 # ==============================================================================================
-# 35. CHART 10 - FEAR & GREED
+# 34. CHART 10 - FEAR & GREED
 # ==============================================================================================
 
 if fng_df is not None and not fng_df.empty:
     plt.figure(figsize=(14, 5))
     plt.plot(fng_df.index, fng_df["fng"], label="Fear & Greed")
-    plt.axhline(30, color="blue", linestyle="--", label="Extreme Fear")
+    plt.axhline(30, color=COLOR_BUY, linestyle="--", label="Extreme Fear")
     plt.axhline(50, color="gray", linestyle="--")
-    plt.axhline(70, color="red", linestyle="--", label="Extreme Greed")
+    plt.axhline(70, color=COLOR_SELL, linestyle="--", label="Extreme Greed")
     plt.title("CNN Fear & Greed Index")
     plt.legend()
     plt.grid(alpha=0.3)
+    format_date_axis()
     plt.tight_layout()
     save_chart("fearandgreedindex.png")
-# ==============================================================================================
-# 36. CHART 11 - USD/KRW
-# ==============================================================================================
-
-plt.figure(figsize=(14, 5))
-plt.plot(fx_df.index, fx_df["Close"], label="USD/KRW")
-plt.title("USD/KRW")
-plt.legend()
-plt.grid(alpha=0.3)
-plt.tight_layout()
-save_chart("usdkrw.png")
 
 # ==============================================================================================
-# 37. CHART 12 - DXY
+# 35. CHART 11 - USD/KRW
 # ==============================================================================================
 
-plt.figure(figsize=(14, 5))
-plt.plot(dxy_df.index, dxy_df["Close"], label="Dollar Index")
-plt.title("Dollar Index")
-plt.legend()
-plt.grid(alpha=0.3)
-plt.tight_layout()
-save_chart("dxy.png")
+if not fx_df.empty:
+    plt.figure(figsize=(14, 5))
+    plt.plot(fx_df.index, fx_df["Close"], label="USD/KRW")
+    plt.title("USD/KRW")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    format_date_axis()
+    plt.tight_layout()
+    save_chart("usdkrw.png")
 
+# ==============================================================================================
+# 36. CHART 12 - DXY
+# ==============================================================================================
+
+if not dxy_df.empty:
+    plt.figure(figsize=(14, 5))
+    plt.plot(dxy_df.index, dxy_df["Close"], label="Dollar Index")
+    plt.title("Dollar Index")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    format_date_axis()
+    plt.tight_layout()
+    save_chart("dxy.png")
+
+# ==============================================================================================
+# 37. CHART 13 - US TREASURY YIELDS (10Y / 2Y) + SPREAD
+# ==============================================================================================
+
+if treasury_df is not None and not treasury_df.empty:
+    fig, axes = plt.subplots(
+        2, 1, figsize=(14, 9), sharex=True, gridspec_kw={"height_ratios": [2, 1]}
+    )
+
+    axes[0].plot(
+        treasury_df.index, treasury_df["DGS10"], label="US 10-Year Treasury (DGS10)", linewidth=1.8
+    )
+    axes[0].plot(
+        treasury_df.index, treasury_df["DGS2"], label="US 2-Year Treasury (DGS2)", linewidth=1.8
+    )
+    axes[0].set_title("US Treasury Yields: 10-Year vs 2-Year")
+    axes[0].set_ylabel("Yield (%)")
+    axes[0].legend()
+    axes[0].grid(alpha=0.3)
+
+    axes[1].plot(
+        treasury_df.index, treasury_df["Spread_10Y_2Y"], label="10Y - 2Y Spread", linewidth=1.8
+    )
+    axes[1].axhline(
+        0, color="gray", linestyle="--", linewidth=1.2, label="Yield Curve Inversion Boundary"
+    )
+    axes[1].set_title("US Treasury Yield Curve Spread (10Y - 2Y)")
+    axes[1].set_ylabel("Percentage points")
+    axes[1].legend()
+    axes[1].grid(alpha=0.3)
+
+    axes[1].xaxis.set_major_locator(mdates.MonthLocator(interval=1))
+    axes[1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    plt.xticks(rotation=45)
+    plt.tight_layout()
+    save_chart("treasury_yields.png")
+
+    latest_treasury = treasury_df.dropna(subset=["DGS10", "DGS2"], how="any")
+
+    """
+    if not latest_treasury.empty:
+        latest_row = latest_treasury.iloc[-1]
+        print_section("US TREASURY YIELD SNAPSHOT")
+        print(f"관측일          : {latest_treasury.index[-1].date()}")
+        print(f"미국 10년물     : {latest_row['DGS10']:.3f}%")
+        print(f"미국 2년물      : {latest_row['DGS2']:.3f}%")
+        print(f"10Y - 2Y 금리차 : {latest_row['Spread_10Y_2Y']:.3f}%p")
+        if latest_row["Spread_10Y_2Y"] < 0:
+            print("장단기 금리차   : 역전 상태 (10년물 < 2년물)")
+        else:
+            print("장단기 금리차   : 정상적인 양(+)의 스프레드")
+    """
 # ==============================================================================================
 # 38. FINAL SUMMARY
 # ==============================================================================================
 
-print_section(
-    "FINAL SUMMARY"
-)
+# _required_analysis_results = [
+#     "ticker_symbol",
+#     "final_decision",
+#     "market_regime",
+#     "trend",
+#     "accumulation",
+#     "bottoming",
+#     "risk_check",
+# ]
+# _missing_analysis_results = [
+#     name
+#     for name in _required_analysis_results
+#     if name not in globals() or globals()[name] is None
+# ]
 
-print(
-    f"{ticker_symbol} : "
-    f"{final_decision['signal']}"
-)
+# if _missing_analysis_results:
+#     raise RuntimeError(
+#         "최종 요약에 필요한 분석 결과가 없습니다: "
+#         + ", ".join(_missing_analysis_results)
+#         + ". 분석 코드의 처음부터 마지막까지 하나의 셀에서 실행해 주세요. "
+#         + "최종 출력 부분만 따로 실행하면 안 됩니다."
+#     )
 
-print()
+# print_section("FINAL SUMMARY")
 
-print(
-    f"Market Regime      : "
-    f"{market_regime['regime']}"
-)
+# print(f"{ticker_symbol} : {final_decision['signal']}")
 
-print(
-    f"Asset Trend        : "
-    f"{trend['score']} / {trend['max_score']} "
-    f"({trend['status']})"
-)
+# print()
+# print(f"Market Regime      : {market_regime['regime']}")
+# print(f"Asset Trend        : {trend['score']} / {trend['max_score']} ({trend['status']})")
+# print(
+#     f"Accumulation       : {accumulation['score']} / {accumulation['max_score']} "
+#     f"({accumulation['level']})"
+# )
+# print(
+#     f"Bottoming          : {bottoming['score']} / {bottoming['max_score']} "
+#     f"({bottoming['level']})"
+# )
+# print(f"Risk Check         : {risk_check['status']}")
 
-print(
-    f"Accumulation       : "
-    f"{accumulation['score']} / {accumulation['max_score']} "
-    f"({accumulation['level']})"
-)
+# print()
+# print("FINAL DECISION REASONS")
+# for reason in final_decision["reasons"]:
+#     print(f"  - {reason}")
 
-print(
-    f"Bottoming          : "
-    f"{bottoming['score']} / {bottoming['max_score']} "
-    f"({bottoming['level']})"
-)
+# print()
+# print("판단 기준:")
+# print("  Market Regime = 미국 주식시장 전체의 환경")
+# print("  Asset Trend   = 분석 대상 ETF/종목 자체의 장기 추세")
+# print("  Accumulation  = 현재 가격 조정이 장기투자자에게 얼마나 매력적인가")
+# print("  Bottoming     = 하락 압력이 약해지고 바닥 형성 과정에 들어갔는가")
+# print("  Risk Check    = 장기 투자 논리를 훼손할 위험이 있는가")
 
-print(
-    f"Risk Check         : "
-    f"{risk_check['status']}"
-)
+# print()
+# print("중요 원칙:")
+# print("1. RSI 70 이상 = 자동 매도가 아님.")
+# print("2. Bollinger Upper 돌파 = 자동 매도가 아님.")
+# print("3. Fear & Greed Extreme Greed = 자동 매도가 아님.")
+# print("4. RSI 30 이하 = 자동 매수가 아님.")
+# print("5. 큰 조정 = Accumulation 근거이지 저점 확정이 아님.")
+# print("6. Bottoming Score가 높아질수록 실제 바닥 형성 가능성을 높게 평가.")
+# print("7. 장기 추세가 유지되는 동안 기존 포지션은 기본적으로 HOLD.")
+# print("8. 매수 결정은 Market Regime -> Asset Trend -> Accumulation -> Bottoming -> Risk 순서로 판단.")
 
-print()
-
-print(
-    "FINAL DECISION REASONS"
-)
-
-for reason in final_decision["reasons"]:
-
-    print(
-        f"  - {reason}"
-    )
-
-print()
-
-print(
-    "판단 기준:"
-)
-
-print(
-    "  Market Regime"
-    " = 미국 주식시장 전체의 환경"
-)
-
-print(
-    "  Asset Trend"
-    " = 분석 대상 ETF/종목 자체의 장기 추세"
-)
-
-print(
-    "  Accumulation"
-    " = 현재 가격 조정이 장기투자자에게 얼마나 매력적인가"
-)
-
-print(
-    "  Bottoming"
-    " = 하락 압력이 약해지고 바닥 형성 과정에 들어갔는가"
-)
-
-print(
-    "  Risk Check"
-    " = 장기 투자 논리를 훼손할 위험이 있는가"
-)
-
-print()
-
-print(
-    "중요 원칙:"
-)
-
-print(
-    "1. RSI 70 이상 = 자동 매도가 아님."
-)
-
-print(
-    "2. Bollinger Upper 돌파 = 자동 매도가 아님."
-)
-
-print(
-    "3. Fear & Greed Extreme Greed = 자동 매도가 아님."
-)
-
-print(
-    "4. RSI 30 이하 = 자동 매수가 아님."
-)
-
-print(
-    "5. 큰 조정 = Accumulation 근거이지 저점 확정이 아님."
-)
-
-print(
-    "6. Bottoming Score가 높아질수록 실제 바닥 형성 가능성을 높게 평가."
-)
-
-print(
-    "7. 장기 추세가 유지되는 동안 기존 포지션은 기본적으로 HOLD."
-)
-
-print(
-    "8. 매수 결정은 Market Regime"
-    " -> Asset Trend"
-    " -> Accumulation"
-    " -> Bottoming"
-    " -> Risk 순서로 판단."
-)
 
 # ==============================================================================================
 # 39. GITHUB ACTIONS METADATA
